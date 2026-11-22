@@ -6,6 +6,8 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+add_definitions(-D_WIN32_WINNT=0x0A00)
+
 find_package(Threads REQUIRED)
 
 # Thêm tất cả các thư mục chứa header (.h) vào đường dẫn include của dự án
@@ -33,4 +35,15 @@ file(GLOB_RECURSE HEADERS
 )
 
 # Tạo file thực thi từ các file nguồn (CMake tự liên kết các file .h tương ứng)
-add_executable(ProjectC ${SOURCES} ${HEADERS})
+add_executable(ProjectC ${SOURCES} ${HEADERS}
+        ProjectC/src/Landform.h
+        ProjectC/src/landform/Fluvial.c
+        ProjectC/src/landform/Fluvial.h
+        ProjectC/src/include/math/NoiseUtil.h
+        ProjectC/src/include/math/Interpolation.h
+        ProjectC/src/TerrainPos.c
+        ProjectC/src/TerrainPos.h
+        ProjectC/src/landform/AlluvialFans.c
+        ProjectC/src/landform/AlluvialFans.h
+        ProjectC/src/Modifier.h
+)

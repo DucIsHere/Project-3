@@ -1,10 +1,26 @@
 package com.pandaismyname1.ultraterraforged.world.worldgen.tile.filter;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+import java.lang.foreign.*;
+
 import com.pandaismyname1.ultraterraforged.world.worldgen.cell.Cell;
 import com.pandaismyname1.ultraterraforged.world.worldgen.noise.NoiseUtil;
 
 public interface Modifier {
-    float getValueModifier(float value);
+    public static final StructLayout MODIFIER = MemoryLayout.structLayout(
+            ValueLayout.JAVA_FLOAT.withName("min"),
+            ValueLayout.JAVA_FLOAT.withName("max"),
+            ValueLayout.JAVA_FLOAT.withName("range"),
+            ValueLayout.JAVA_BOOLEAN.withName("invert")
+    );
+
+    public static final VarHandle MD_MIN = MODIFIER.varHandle(MemoryLayout.PathElement.groupElement("min"));
+    public static final VarHandle MD_MAX = MODIFIER.varHandle(MemoryLayout.PathElement.groupElement("max"));
+    public static final VarHandle MD_RANGE = MODIFIER.varHandle(MemoryLayout.PathElement.groupElement("range"));
+    public static final VarHandle MD_INVERT = MODIFIER.varHandle(MemoryLayout.PathElement.groupElement("invert"));
+
+    public float getValueModifier(float value);
     
     default float modify(Cell cell, float value) {
     	float strengthModifier = 1.0F;

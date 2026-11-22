@@ -55,7 +55,7 @@ static inline double map(double value, double from, double to, double min, doubl
     return from + alpha * (to - from);
 }
 
-static inline float pow(float value, int power)
+static inline float nu_pow(float value, int power)
 {
     if (power == 0)
     {

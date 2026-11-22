@@ -1,725 +1,679 @@
-//
-// Created by BaoZhuang on 30/10/2026.
-//
-// Hybrid scheduler:
-//   * lock-free : MPMC queues, arena CAS allocation, dependency_count (DAG fan-in),
-//                 submit hold, reference counting, counters/futex waits.
-//   * mutex/cond: worker sleep/wake (wake_lock), PDE round serialisation (call_lock)
-//                 and PDE completion signal (dispath_lock).
-//
+#include "ThreadPool.h"     // must stay first
 
-#include "ThreadPool.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(PCCORE_OS_WINDOWS)
+#include <malloc.h>
+#endif
 
-/* SIZE_MAX / NULL mean that the current thread is not a pool worker. */
-static _Thread_local size_t g_worker_thread_id = SIZE_MAX;
-static _Thread_local Thrd*  g_worker_pool = NULL;
-static _Thread_local uint32_t g_serial_pde_depth = 0;
+// ------------------------------------------------------------------ atomic shorthands
+#define LD(p, mo)              atomic_load_explicit(ATOMIC_PTR(p), mo)
+#define ST(p, v, mo)           atomic_store_explicit(ATOMIC_PTR(p), v, mo)
+#define FADD(p, v, mo)         atomic_fetch_add_explicit(ATOMIC_PTR(p), v, mo)
+#define FSUB(p, v, mo)         atomic_fetch_sub_explicit(ATOMIC_PTR(p), v, mo)
+#define XCHG(p, v, mo)         atomic_exchange_explicit(ATOMIC_PTR(p), v, mo)
+#define CAS_W(p, e, d, s, f)   atomic_compare_exchange_weak_explicit(ATOMIC_PTR(p), e, d, s, f)
+#define CAS_S(p, e, d, s, f)   atomic_compare_exchange_strong_explicit(ATOMIC_PTR(p), e, d, s, f)
 
+#define DEP_NIL 0xFFFFFFFFu
+#define NOT_A_WORKER ((size_t)-1)
+#define MAX_DETECT_CPUS 256
+
+_Static_assert((TQ_CAPACITY & (TQ_CAPACITY - 1)) == 0, "TQ_CAPACITY must be a power of two");
+_Static_assert((ARENA_CAPACITY & (ARENA_CAPACITY - 1)) == 0, "ARENA_CAPACITY must be a power of two");
+_Static_assert(ARENA_CAPACITY <= TQ_CAPACITY, "a queue must never be able to overflow");
 _Static_assert(TASK_STATE_FREE == 0, "a zeroed arena must mean FREE");
-_Static_assert(_Alignof(TaskHandle) >= CL, "TaskHandle must be cache-line aligned");
-_Static_assert(_Alignof(MPMCQueue) >= CL, "MPMCQueue must be cache-line aligned");
-_Static_assert(_Alignof(Thrd) >= CL, "Thrd must be cache-line aligned");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "int must be lock-free");
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "64-bit atomics must be lock-free");
+_Static_assert(sizeof(TaskHandle) % CL == 0, "TaskHandle must be a whole number of cache lines");
 
-static INLINE bool on_pool_worker(const Thrd* pool) {
-    return g_worker_pool == pool && g_worker_thread_id < pool->thread_count;
-}
+static _Thread_local Thrd*  g_worker_pool = NULL;
+static _Thread_local size_t g_worker_thread_id = NOT_A_WORKER;
 
-/* ------------------------------------------------------------------------- */
-/* Native sync wrappers                                                      */
-/* ------------------------------------------------------------------------- */
-
-static INLINE void native_mutex_init(native_mutex_t* mtx) {
+static INLINE void pc_yield(void) {
 #if defined(PCCORE_OS_WINDOWS)
-    InitializeCriticalSection(mtx);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_mutex_init(mtx, NULL);
-#endif
-}
-
-static INLINE void native_mutex_destroy(native_mutex_t* mtx) {
-#if defined(PCCORE_OS_WINDOWS)
-    DeleteCriticalSection(mtx);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_mutex_destroy(mtx);
-#endif
-}
-
-static INLINE void native_mutex_lock(native_mutex_t* mtx) {
-#if defined(PCCORE_OS_WINDOWS)
-    EnterCriticalSection(mtx);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_mutex_lock(mtx);
-#endif
-}
-
-static INLINE void native_mutex_unlock(native_mutex_t* mtx) {
-#if defined(PCCORE_OS_WINDOWS)
-    LeaveCriticalSection(mtx);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_mutex_unlock(mtx);
-#endif
-}
-
-static INLINE void native_cond_init(native_cond_t* cond) {
-#if defined(PCCORE_OS_WINDOWS)
-    InitializeConditionVariable(cond);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_cond_init(cond, NULL);
-#endif
-}
-
-static INLINE void native_cond_destroy(native_cond_t* cond) {
-#if defined(PCCORE_OS_WINDOWS)
-    (void)cond;
-#elif defined(PCCORE_OS_LINUX)
-    pthread_cond_destroy(cond);
-#endif
-}
-
-static INLINE void native_cond_wait(native_cond_t* cond, native_mutex_t* mtx) {
-#if defined(PCCORE_OS_WINDOWS)
-    SleepConditionVariableCS(cond, mtx, INFINITE);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_cond_wait(cond, mtx);
-#endif
-}
-
-static INLINE void native_cond_signal(native_cond_t* cond) {
-#if defined(PCCORE_OS_WINDOWS)
-    WakeConditionVariable(cond);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_cond_signal(cond);
-#endif
-}
-
-static INLINE void native_cond_broadcast(native_cond_t* cond) {
-#if defined(PCCORE_OS_WINDOWS)
-    WakeAllConditionVariable(cond);
-#elif defined(PCCORE_OS_LINUX)
-    pthread_cond_broadcast(cond);
-#endif
-}
-
-static INLINE void cpu_relax(void) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    __asm__ volatile("yield" ::: "memory");
-#endif
-}
-
-static INLINE void os_yield(void) {
-#if defined(PCCORE_OS_LINUX)
-    sched_yield();
-#elif defined(PCCORE_OS_WINDOWS)
     SwitchToThread();
-#endif
-}
-
-/* Worker sleep/wake: signalled under wake_lock so a sleeper can't miss it. */
-static INLINE void wake_one_worker(Thrd* pool) {
-    native_mutex_lock(&pool->wake_lock);
-    native_cond_signal(&pool->wake_signals);
-    native_mutex_unlock(&pool->wake_lock);
-}
-
-static void pool_wake_all(Thrd* pool) {
-    native_mutex_lock(&pool->wake_lock);
-    native_cond_broadcast(&pool->wake_signals);
-    native_mutex_unlock(&pool->wake_lock);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Topology / affinity                                                       */
-/* ------------------------------------------------------------------------- */
-
-void pool_bind_thread_affinity(size_t core_id) {
-#if defined(PCCORE_OS_WINDOWS)
-    if (core_id >= sizeof(DWORD_PTR) * CHAR_BIT) return;
-    HANDLE thread = GetCurrentThread();
-    DWORD_PTR mask = ((DWORD_PTR)1) << core_id;
-    (void)SetThreadAffinityMask(thread, mask);
-#elif defined(PCCORE_OS_LINUX)
-    if (core_id >= CPU_SETSIZE) return;
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(core_id, &mask);
-    pthread_t current_thread = pthread_self();
-    (void)pthread_setaffinity_np(current_thread, sizeof(mask), &mask);
-#endif
-}
-
-static void init_topology_info(Thrd* pool) {
-    /*
-     * The P/E classification assumes the common 8P+8E logical-CPU ordering.
-     * On Linux, affinity uses the process' actually allowed CPU IDs rather than
-     * assuming that the allowed set starts at CPU 0.
-     */
-#if defined(PCCORE_OS_LINUX)
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    const bool have_allowed_set =
-        (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
-    size_t next_cpu = 0;
-#endif
-
-    for (size_t i = 0; i < TOTAL_HARDWARE_THREADS; ++i) {
-        pool->info[i].thread_id = i;
-#if defined(PCCORE_OS_LINUX)
-        if (have_allowed_set) {
-            while (next_cpu < CPU_SETSIZE && !CPU_ISSET(next_cpu, &allowed))
-                ++next_cpu;
-            pool->info[i].core_id = (next_cpu < CPU_SETSIZE) ? next_cpu++ : i;
-        } else {
-            pool->info[i].core_id = i;
-        }
 #else
-        pool->info[i].core_id = i;
+    sched_yield();
 #endif
-        pool->info[i].core_type = (i < 16) ? CORE_TYPE_PCORE : CORE_TYPE_ECORE;
-        pool->info[i].is_smt_thread = (i < 16) && ((i & 1u) != 0);
-        pool->info[i].os_tid = 0;
-    }
 }
 
-/* ------------------------------------------------------------------------- */
-/* Lock-free MPMC queue (Vyukov bounded queue)                               */
-/* ------------------------------------------------------------------------- */
+static void* pc_aligned_alloc(size_t align, size_t size) {
+#if defined(PCCORE_OS_WINDOWS)
+    return _aligned_malloc(size, align);
+#else
+    return aligned_alloc(align, (size + align - 1) & ~(align - 1));
+#endif
+}
 
+static void pc_aligned_free(void* p) {
+#if defined(PCCORE_OS_WINDOWS)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+static void execute_task_handle(TaskHandle* task);
+
+// ------------------------------------------------------------------ bounded MPMC queue (Vyukov)
 static void init_mpmc_queue(MPMCQueue* q) {
-    atomic_init(ATOMIC_PTR(&q->head), 0);
-    atomic_init(ATOMIC_PTR(&q->tail), 0);
-    for (size_t i = 0; i < TQ_CAPACITY; ++i) {
-        atomic_init(ATOMIC_PTR(&q->ring[i].squence), i);
+    for (size_t i = 0; i < TQ_CAPACITY; i++) {
+        ST(&q->ring[i].sequence, i, memory_order_relaxed);
         q->ring[i].task = NULL;
     }
+    ST(&q->head, 0, memory_order_relaxed);
+    ST(&q->tail, 0, memory_order_relaxed);
 }
 
-static INLINE bool queue_push(Thrd* pool, TaskPriority prio, CoreType core_type, TaskHandle* task) {
-    MPMCQueue* q = (core_type == CORE_TYPE_PCORE)
-        ? &pool->p_queue[prio]
-        : &pool->e_queue[prio];
-
-    QueueCell* cell;
-    size_t pos = atomic_load_explicit(ATOMIC_PTR(&q->tail), memory_order_relaxed);
-    uint32_t spin_count = 0;
-
+static bool mpmc_push(MPMCQueue* q, TaskHandle* task) {
+    size_t pos = LD(&q->tail, memory_order_relaxed);
     for (;;) {
-        cell = &q->ring[pos % TQ_CAPACITY];
-        const size_t seq = atomic_load_explicit(ATOMIC_PTR(&cell->squence), memory_order_acquire);
-        const intptr_t diff = (intptr_t)seq - (intptr_t)pos;
-
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    ATOMIC_PTR(&q->tail), &pos, pos + 1,
-                    memory_order_relaxed, memory_order_relaxed)) {
-                break;
+        QueueCell* cell = &q->ring[pos & (TQ_CAPACITY - 1)];
+        size_t seq = LD(&cell->sequence, memory_order_acquire);
+        intptr_t dif = (intptr_t)seq - (intptr_t)pos;
+        if (dif == 0) {
+            if (CAS_W(&q->tail, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                cell->task = task;
+                ST(&cell->sequence, pos + 1, memory_order_release);
+                return true;
             }
-        } else if (diff < 0) {
-            /* Queue full: back off without taking a lock. */
-            if (++spin_count > 2048) {
-                os_yield();
-                spin_count = 0;
-            } else {
-                cpu_relax();
-            }
-            pos = atomic_load_explicit(ATOMIC_PTR(&q->tail), memory_order_relaxed);
+        } else if (dif < 0) {
+            return false;                       // full (or a pop on this cell is still finishing)
         } else {
-            pos = atomic_load_explicit(ATOMIC_PTR(&q->tail), memory_order_relaxed);
+            pos = LD(&q->tail, memory_order_relaxed);
         }
     }
-
-    cell->task = task;
-    atomic_store_explicit(ATOMIC_PTR(&cell->squence), pos + 1, memory_order_release);
-    return true;
 }
 
-static INLINE TaskHandle* queue_pop(Thrd* pool, TaskPriority prio, CoreType core_type) {
-    MPMCQueue* q = (core_type == CORE_TYPE_PCORE)
-        ? &pool->p_queue[prio]
-        : &pool->e_queue[prio];
-
-    QueueCell* cell;
-    size_t pos = atomic_load_explicit(ATOMIC_PTR(&q->head), memory_order_relaxed);
-
+static TaskHandle* mpmc_pop(MPMCQueue* q) {
+    size_t pos = LD(&q->head, memory_order_relaxed);
     for (;;) {
-        cell = &q->ring[pos % TQ_CAPACITY];
-        const size_t seq = atomic_load_explicit(ATOMIC_PTR(&cell->squence), memory_order_acquire);
-        const intptr_t diff = (intptr_t)seq - (intptr_t)(pos + 1);
-
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    ATOMIC_PTR(&q->head), &pos, pos + 1,
-                    memory_order_relaxed, memory_order_relaxed)) {
-                break;
+        QueueCell* cell = &q->ring[pos & (TQ_CAPACITY - 1)];
+        size_t seq = LD(&cell->sequence, memory_order_acquire);
+        intptr_t dif = (intptr_t)seq - (intptr_t)(pos + 1);
+        if (dif == 0) {
+            if (CAS_W(&q->head, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                TaskHandle* t = cell->task;
+                ST(&cell->sequence, pos + TQ_CAPACITY, memory_order_release);
+                return t;
             }
-        } else if (diff < 0) {
-            return NULL; /* Empty */
+        } else if (dif < 0) {
+            return NULL;                        // empty
         } else {
-            pos = atomic_load_explicit(ATOMIC_PTR(&q->head), memory_order_relaxed);
+            pos = LD(&q->head, memory_order_relaxed);
         }
     }
-
-    TaskHandle* task = cell->task;
-    atomic_store_explicit(ATOMIC_PTR(&cell->squence), pos + TQ_CAPACITY, memory_order_release);
-    return task;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Task arena + reference counting                                           */
-/* ------------------------------------------------------------------------- */
+static INLINE MPMCQueue* queue_for(Thrd* pool, TaskPriority prio, CoreType core) {
+    return core == CORE_TYPE_PCORE ? &pool->p_queue[prio] : &pool->e_queue[prio];
+}
 
-/*
- * Lifetime of a TaskHandle (`active` is a reference count):
- *   1  creator/execution reference   (dropped when the task finishes executing)
- *  +1  temporary submit reference    (dropped at the end of pool_submit_task)
- *  +1  per forked child              (dropped when the child finishes)
- *  +1  per dependency edge in flight (dropped after fan-out touches the dependent)
- * The slot returns to the arena when the count reaches 0.
- *
- * dependency_count starts at 1: that is the "submission hold". It is released by
- * pool_submit_task, and whoever moves the count 1 -> 0 schedules the task
- * exactly once. This is the lock-free DAG fan-in.
- */
-static INLINE TaskHandle* arena_alloc_task(Thrd* pool) {
-    const size_t arena_capacity = TQ_CAPACITY * 2;
-    uint32_t spin_count = 0;
+// A queue cannot be truly full (ARENA_CAPACITY <= TQ_CAPACITY); a false return is a transient race, so retry.
+static void queue_push(Thrd* pool, TaskPriority prio, CoreType core, TaskHandle* t) {
+    MPMCQueue* q = queue_for(pool, prio, core);
+    while (!mpmc_push(q, t)) cpu_relax();
+}
 
+static INLINE TaskHandle* pop_prio_range(Thrd* pool, CoreType core, int first_prio) {
+    for (int p = first_prio; p < TASK_PRIO_COUNT; p++) {
+        TaskHandle* t = mpmc_pop(queue_for(pool, (TaskPriority)p, core));
+        if (t) return t;
+    }
+    return NULL;
+}
+
+// Stealing rules:
+//   PCORE worker: P queues, then E queues (anything).
+//   ECORE worker: E queues, then P queues EXCEPT CRITICAL (keeps the critical path on fast cores).
+// wake_for_task() below must stay consistent with these rules.
+static INLINE TaskHandle* find_task(Thrd* pool, bool is_p_core) {
+    TaskHandle* t;
+    if (is_p_core) {
+        t = pop_prio_range(pool, CORE_TYPE_PCORE, 0);
+        return t ? t : pop_prio_range(pool, CORE_TYPE_ECORE, 0);
+    }
+    t = pop_prio_range(pool, CORE_TYPE_ECORE, 0);
+    return t ? t : pop_prio_range(pool, CORE_TYPE_PCORE, TASK_PRIO_CRITICAL + 1);
+}
+
+// ------------------------------------------------------------------ waking sleepers (eventcount over a futex)
+//
+// Sleeper : seq = load(seq); sleepers++; fence; re-check everything; futex_wait(seq, seq0); sleepers--
+// Producer: publish work;     fence;       if (sleepers) { seq++; futex_wake }
+// The fences make sure one side always sees the other, so a wakeup can never be lost.
+static INLINE bool wake_type(Thrd* pool, int t, int32_t n) {
+    atomic_thread_fence(memory_order_seq_cst);
+    if (LD(&pool->wake[t].sleepers, memory_order_relaxed) > 0) {
+        FADD(&pool->wake[t].seq, 1, memory_order_release);
+        sys_futex_wake(&pool->wake[t].seq, n);
+        return true;
+    }
+    return false;
+}
+
+static INLINE void wake_all(Thrd* pool) {
+    atomic_thread_fence(memory_order_seq_cst);
+    for (int t = 0; t < 2; t++) {
+        if (LD(&pool->wake[t].sleepers, memory_order_relaxed) > 0) {
+            FADD(&pool->wake[t].seq, 1, memory_order_release);
+            sys_futex_wake(&pool->wake[t].seq, INT32_MAX);
+        }
+    }
+}
+
+static INLINE void wake_for_task(Thrd* pool, CoreType target, TaskPriority prio) {
+    if (wake_type(pool, (int)target, 1)) return;
+    // nobody of the right type is asleep: try the type that is allowed to steal it
+    bool other_may_steal = (target == CORE_TYPE_PCORE) ? (prio != TASK_PRIO_CRITICAL) : true;
+    if (other_may_steal) wake_type(pool, target == CORE_TYPE_PCORE ? CORE_TYPE_ECORE : CORE_TYPE_PCORE, 1);
+}
+
+// ------------------------------------------------------------------ dependency node pool (Treiber stack, tagged)
+static void dep_pool_init(Thrd* pool) {
+    MemoryArena* a = &pool->memory_arena;
+    for (uint32_t i = 0; i < DEP_NODE_CAPACITY; i++) {
+        ST(&a->dep_nodes[i].free_next, i + 1 < DEP_NODE_CAPACITY ? i + 1 : DEP_NIL, memory_order_relaxed);
+    }
+    ST(&a->dep_free_head, (uint64_t)0, memory_order_relaxed);   // tag 0, index 0
+}
+
+static DependencyNode* dep_node_alloc(Thrd* pool) {
+    MemoryArena* a = &pool->memory_arena;
+    uint64_t head = LD(&a->dep_free_head, memory_order_acquire);
     for (;;) {
-        const size_t idx = atomic_fetch_add_explicit(
-            ATOMIC_PTR(&pool->memory_arena.arena_idx), 1, memory_order_relaxed);
-        const size_t slot = idx % arena_capacity;
-        TaskHandle* task = &pool->memory_arena.pool_arena[slot];
+        uint32_t idx = (uint32_t)head;
+        if (idx == DEP_NIL) return NULL;
+        uint32_t next = LD(&a->dep_nodes[idx].free_next, memory_order_relaxed);
+        uint64_t tag = (uint32_t)((head >> 32) + 1);
+        uint64_t nh = (tag << 32) | next;
+        if (CAS_W(&a->dep_free_head, &head, nh, memory_order_acq_rel, memory_order_acquire))
+            return &a->dep_nodes[idx];
+    }
+}
 
-        TaskState expected = TASK_STATE_FREE;
-        if (atomic_compare_exchange_strong_explicit(
-                ATOMIC_PTR(&task->state), &expected, TASK_STATE_WAITING_DEP,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            task->func = NULL;
-            task->arg = NULL;
-            task->counter = NULL;
-            task->feature_result = NULL;
-            task->parent = NULL;
-            task->pool = pool;
-            task->priority = TASK_PRIO_NORMAL;
-            task->target_core = CORE_TYPE_PCORE;
+static void dep_node_free(Thrd* pool, DependencyNode* n) {
+    MemoryArena* a = &pool->memory_arena;
+    uint32_t idx = (uint32_t)(n - a->dep_nodes);
+    uint64_t head = LD(&a->dep_free_head, memory_order_relaxed);
+    uint64_t nh;
+    do {
+        ST(&n->free_next, (uint32_t)head, memory_order_relaxed);
+        uint64_t tag = (uint32_t)((head >> 32) + 1);
+        nh = (tag << 32) | idx;
+    } while (!CAS_W(&a->dep_free_head, &head, nh, memory_order_release, memory_order_relaxed));
+}
 
-            atomic_store_explicit(ATOMIC_PTR(&task->dependency_count), 1, memory_order_relaxed); /* submission hold */
-            atomic_store_explicit(ATOMIC_PTR(&task->dependents_head), NULL, memory_order_relaxed);
-            atomic_store_explicit(ATOMIC_PTR(&task->active), 1, memory_order_relaxed);
-            atomic_store_explicit(ATOMIC_PTR(&task->submit_state), 0, memory_order_relaxed);
-            return task;
+// ------------------------------------------------------------------ task arena
+static void arena_free_task(TaskHandle* t) {
+    ST(&t->state, TASK_STATE_FREE, memory_order_release);
+}
+
+// Returned task has dependency_count == 1: the "submission hold", released by pool_submit_task.
+static TaskHandle* arena_alloc_task(Thrd* pool) {
+    size_t misses = 0;
+    for (;;) {
+        size_t idx = FADD(&pool->memory_arena.arena_idx, 1, memory_order_relaxed);
+        TaskHandle* t = &pool->memory_arena.pool_arena[idx & (ARENA_CAPACITY - 1)];
+
+        if (LD(&t->state, memory_order_relaxed) == TASK_STATE_FREE) {
+            TaskState expected = TASK_STATE_FREE;
+            if (CAS_S(&t->state, &expected, TASK_STATE_WAITING_DEP, memory_order_acq_rel, memory_order_relaxed)) {
+                t->func = NULL;
+                t->arg = NULL;
+                t->simple_func = NULL;
+                t->counter = NULL;
+                t->feature_result = NULL;
+                t->parent = NULL;
+                t->pool = pool;
+                t->priority = TASK_PRIO_NORMAL;
+                t->target_core = CORE_TYPE_PCORE;
+                ST(&t->dependents_head, (DependencyNode*)NULL, memory_order_relaxed);
+                ST(&t->dependency_count, 1, memory_order_relaxed);
+                ST(&t->active, 0, memory_order_relaxed);
+                return t;
+            }
         }
 
-        if (++spin_count > 1024) {
-            os_yield();
-            spin_count = 0;
+        // A whole lap without a free slot: the arena is full. Run a task ourselves so the pool keeps draining.
+        if (++misses >= ARENA_CAPACITY) {
+            misses = 0;
+            TaskHandle* h = find_task(pool, true);
+            if (h) execute_task_handle(h);
+            else   pc_yield();
         } else {
             cpu_relax();
         }
     }
 }
 
-static INLINE void arena_free_task(TaskHandle* task) {
-    DependencyNode* curr = atomic_exchange_explicit(
-        ATOMIC_PTR(&task->dependents_head), NULL, memory_order_acq_rel);
-    while (curr) {
-        DependencyNode* next = curr->next;
-        free(curr);
-        curr = next;
-    }
-
-    task->func = NULL;
-    task->arg = NULL;
-    task->counter = NULL;
-    task->feature_result = NULL;
-    task->parent = NULL;
-    task->pool = NULL;
-    atomic_store_explicit(ATOMIC_PTR(&task->dependency_count), 0, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&task->active), 0, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&task->submit_state), 0, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&task->state), TASK_STATE_FREE, memory_order_release);
+// ------------------------------------------------------------------ running tasks
+static void schedule_task(TaskHandle* t) {
+    // read everything first: once pushed, another worker may run and recycle `t`
+    Thrd* pool = t->pool;
+    TaskPriority prio = t->priority;
+    CoreType target = t->target_core;
+    ST(&t->state, TASK_STATE_READY, memory_order_release);
+    queue_push(pool, prio, target, t);
+    wake_for_task(pool, target, prio);
 }
 
-static INLINE void task_release_reference(TaskHandle* task) {
-    if (atomic_fetch_sub_explicit(ATOMIC_PTR(&task->active), 1, memory_order_acq_rel) == 1) {
-        arena_free_task(task);
-    }
-}
+static void execute_task_handle(TaskHandle* task) {
+    Thrd* pool = task->pool;
+    ST(&task->state, TASK_STATE_EXECUTING, memory_order_release);
 
-/* Caller must hold a reference and must have just taken dependency_count 1 -> 0. */
-static INLINE void schedule_task(TaskHandle* task) {
-    TaskState expected = TASK_STATE_WAITING_DEP;
-    if (atomic_compare_exchange_strong_explicit(
-            ATOMIC_PTR(&task->state), &expected, TASK_STATE_READY,
-            memory_order_acq_rel, memory_order_acquire)) {
-        Thrd* pool = task->pool;
-        const TaskPriority priority = task->priority;
-        const CoreType target = task->target_core;
-        (void)queue_push(pool, priority, target, task);
-        wake_one_worker(pool);
-    }
-}
+    void* res = NULL;
+    if (task->simple_func)  task->simple_func(task->arg);
+    else if (task->func)    res = task->func(task, task->arg);
 
-static INLINE void execute_task_handle(TaskHandle* task) {
-    if (!task) return;
+    if (task->feature_result) ST(task->feature_result, res, memory_order_release);
+    ST(&task->state, TASK_STATE_FINISHED, memory_order_release);
 
-    TaskState expected = TASK_STATE_READY;
-    if (!atomic_compare_exchange_strong_explicit(
-            ATOMIC_PTR(&task->state), &expected, TASK_STATE_EXCUTING,
-            memory_order_acq_rel, memory_order_acquire)) {
-        return; /* Prevent accidental double execution through the public pop API. */
+    // Fan-out: release dependents. The list is detached with one exchange.
+    DependencyNode* node = XCHG(&task->dependents_head, (DependencyNode*)NULL, memory_order_acq_rel);
+    while (node) {
+        DependencyNode* next = node->next;
+        TaskHandle* dep = node->task;
+        dep_node_free(pool, node);
+        if (FSUB(&dep->dependency_count, 1, memory_order_acq_rel) == 1) schedule_task(dep);
+        node = next;
     }
 
-    void* result = task->func ? task->func(task, task->arg) : NULL;
-    if (task->feature_result) {
-        atomic_store_explicit(ATOMIC_PTR(task->feature_result), result, memory_order_release);
-    }
-
-    atomic_store_explicit(ATOMIC_PTR(&task->state), TASK_STATE_FINISHED, memory_order_release);
-
-    /* Fan-out: release dependent tasks in the DAG (lock-free dependency_count). */
-    DependencyNode* curr = atomic_load_explicit(
-        ATOMIC_PTR(&task->dependents_head), memory_order_acquire);
-    while (curr) {
-        DependencyNode* next = curr->next;
-        TaskHandle* dependent = curr->task;
-        /* Keep the dependent alive while this edge is processed. */
-        atomic_fetch_add_explicit(ATOMIC_PTR(&dependent->active), 1, memory_order_relaxed);
-        if (atomic_fetch_sub_explicit(
-                ATOMIC_PTR(&dependent->dependency_count), 1, memory_order_acq_rel) == 1) {
-            schedule_task(dependent);
-        }
-        task_release_reference(dependent);
-        curr = next;
-    }
-
-    /* Save all fields needed below before releasing this task's arena slot. */
     TaskHandle* parent = task->parent;
     pc_counter_t* counter = task->counter;
 
-    /* Drop this child's reference to its parent, if it is a forked subtask. */
-    if (parent) task_release_reference(parent);
+    arena_free_task(task);                      // `task` must not be touched after this line
 
-    /* Drop this task's execution reference. Children/schedulers hold extra references. */
-    task_release_reference(task);
-
-    /* Counter decrement is deliberately last: zero means all task cleanup is done. */
-    if (counter) {
-        const int32_t prev = atomic_fetch_sub_explicit(ATOMIC_PTR(counter), 1, memory_order_release);
-        if (prev == 1) sys_futex_wake(counter, INT32_MAX);
+    if (parent && FSUB(&parent->active, 1, memory_order_acq_rel) == 1) {
+        wake_all(pool);                         // a pool_fork_active() caller may be asleep
+    }
+    if (counter && FSUB(counter, 1, memory_order_acq_rel) == 1) {
+        sys_futex_wake(counter, INT32_MAX);     // pool_wait() sleepers
+        wake_all(pool);                         // pool_wait_active() sleepers
     }
 }
 
-/* ------------------------------------------------------------------------- */
-/* Work finding                                                              */
-/* ------------------------------------------------------------------------- */
+// Run tasks until *c <= 0; sleep (on the worker wake word) only when there is nothing to run.
+static void help_until_zero(Thrd* pool, pc_counter_t* c) {
+    const bool is_worker = (g_worker_pool == pool);
+    const CoreType me = is_worker ? pool->info[g_worker_thread_id].core_type : CORE_TYPE_PCORE;
+    const bool is_p = (me == CORE_TYPE_PCORE);
+    WakeSlot* slot = &pool->wake[me];
+    uint32_t idle = 0;
 
-typedef struct { Thrd* pool; size_t id; } WorkerInit;
+    while (LD(c, memory_order_acquire) > 0 && !LD(&pool->shutdown, memory_order_acquire)) {
+        TaskHandle* t = find_task(pool, is_p);
+        if (t) { execute_task_handle(t); idle = 0; continue; }
+        if (idle++ < 200) { cpu_relax(); continue; }
 
-static INLINE TaskHandle* pop_any_prio(Thrd* pool, CoreType core) {
-    for (int p = 0; p < TASK_PRIO_COUNT; p++) {
-        TaskHandle* t = queue_pop(pool, (TaskPriority)p, core);
-        if (t) return t;
+        int32_t seq = LD(&slot->seq, memory_order_acquire);
+        FADD(&slot->sleepers, 1, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
+
+        t = NULL;
+        bool no_need_to_sleep = LD(c, memory_order_acquire) <= 0 ||
+                                LD(&pool->shutdown, memory_order_acquire) ||
+                                (t = find_task(pool, is_p)) != NULL;
+        if (!no_need_to_sleep) sys_futex_wait(&slot->seq, seq);
+        FSUB(&slot->sleepers, 1, memory_order_relaxed);
+
+        if (t) execute_task_handle(t);
+        idle = 0;
     }
-    return NULL;
 }
 
-static INLINE TaskHandle* find_task(Thrd* pool, bool is_p_core) {
-    CoreType own = is_p_core ? CORE_TYPE_PCORE : CORE_TYPE_ECORE;
-    CoreType other = is_p_core ? CORE_TYPE_ECORE : CORE_TYPE_PCORE;
-    TaskHandle* t = pop_any_prio(pool, own);
-    return t ? t : pop_any_prio(pool, other);
-}
-
-/* ------------------------------------------------------------------------- */
-/* PDE (parallel data execution) worker side                                 */
-/* ------------------------------------------------------------------------- */
-
-static INLINE void pde_run_chunk(Thrd* pool, size_t thread_id) {
-    const size_t total = pool->pde.total_elements;
-    const size_t chunk = 1 + (total - 1) / pool->thread_count;
-    const size_t start = thread_id * chunk;
-    const size_t end = (start >= total || chunk > total - start)
-        ? total
-        : start + chunk;
+// ------------------------------------------------------------------ PDE (parallel-for with barrier)
+static void pde_run_chunk(Thrd* pool, size_t thread_id) {
+    size_t total = pool->pde.total_elements;
+    size_t chunk = (total + pool->thread_count - 1) / pool->thread_count;
+    size_t start = thread_id * chunk;
+    size_t end = (start + chunk > total) ? total : start + chunk;
 
     if (start < total && pool->pde.func) {
         ParallelRange range = {
-            .start_idx = start,
-            .end_idx = end,
-            .thread_id = thread_id,
-            .user_data = pool->pde.user_data,
-            .pool = pool
+            .start_idx = start, .end_idx = end, .thread_id = thread_id,
+            .user_data = pool->pde.user_data, .pool = pool
         };
         pool->pde.func(&range);
     }
-
-    if (atomic_fetch_sub_explicit(
-            ATOMIC_PTR(&pool->pde.pending_workers), 1, memory_order_acq_rel) == 1) {
-        native_mutex_lock(&pool->pde.dispath_lock);
-        native_cond_broadcast(&pool->pde.dispath_signals);
-        native_mutex_unlock(&pool->pde.dispath_lock);
+    if (FSUB(&pool->pde.pending_workers, 1, memory_order_acq_rel) == 1) {
+        sys_futex_wake(&pool->pde.pending_workers, INT32_MAX);
     }
 }
 
-/* ------------------------------------------------------------------------- */
-/* Worker thread                                                             */
-/* ------------------------------------------------------------------------- */
+// ------------------------------------------------------------------ topology detection
+typedef struct {
+    uint32_t cpu_index;
+    uint32_t core_id;
+    CoreType type;
+    bool smt;
+} CpuDesc;
+
+// "0-3,8,10-11" -> mask
+static void parse_cpulist(const char* s, bool* mask, size_t cap) {
+    while (*s) {
+        while (*s && (*s < '0' || *s > '9')) s++;
+        if (!*s) break;
+        char* end;
+        long a = strtol(s, &end, 10), b = a;
+        s = end;
+        if (*s == '-') { s++; b = strtol(s, &end, 10); s = end; }
+        for (long i = a; i <= b; i++) if (i >= 0 && (size_t)i < cap) mask[i] = true;
+    }
+}
+
+// order: physical-core primaries (fast first, then slow), SMT siblings last
+static int cpu_cmp(const void* pa, const void* pb) {
+    const CpuDesc* a = (const CpuDesc*)pa;
+    const CpuDesc* b = (const CpuDesc*)pb;
+    if (a->smt != b->smt) return a->smt ? 1 : -1;
+    if (a->type != b->type) return (int)a->type - (int)b->type;
+    return (a->cpu_index > b->cpu_index) - (a->cpu_index < b->cpu_index);
+}
+
+// Sorts/filters `cpus` in place and returns how many workers to start.
+static size_t topology_select(CpuDesc* cpus, size_t n, size_t want, unsigned flags) {
+    if (flags & POOL_FLAG_NO_SMT) {
+        size_t k = 0;
+        for (size_t i = 0; i < n; i++) if (!cpus[i].smt) cpus[k++] = cpus[i];
+        n = k;
+    }
+    if (n == 0) return 0;
+    qsort(cpus, n, sizeof(CpuDesc), cpu_cmp);
+    if (want == 0 || want > n) want = n;
+    if (want > MAX_POOL_THREADS) want = MAX_POOL_THREADS;
+
+    // Process restricted to slow cores only? Then they are the fast ones for us.
+    bool any_p = false;
+    for (size_t i = 0; i < want; i++) if (cpus[i].type == CORE_TYPE_PCORE) any_p = true;
+    if (!any_p) for (size_t i = 0; i < want; i++) cpus[i].type = CORE_TYPE_PCORE;
+    return want;
+}
+
+#if defined(PCCORE_OS_LINUX)
+static bool read_text_file(const char* path, char* buf, size_t cap) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = fgets(buf, (int)cap, f) != NULL;
+    fclose(f);
+    return ok;
+}
+
+static size_t detect_cpus(CpuDesc* out, size_t max) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) {
+        long onln = sysconf(_SC_NPROCESSORS_ONLN);
+        for (long i = 0; i < onln && i < CPU_SETSIZE; i++) CPU_SET((int)i, &allowed);
+    }
+
+    // Intel hybrid exposes the P-core set here; AMD / non-hybrid CPUs do not have this file.
+    static bool perf[CPU_SETSIZE];
+    char buf[1024];
+    bool hybrid = false;
+    memset(perf, 0, sizeof perf);
+    if (read_text_file("/sys/devices/cpu_core/cpus", buf, sizeof buf)) {
+        parse_cpulist(buf, perf, CPU_SETSIZE);
+        hybrid = true;
+    }
+
+    size_t n = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && n < max; cpu++) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        uint32_t leader = (uint32_t)cpu;
+        char path[128];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        if (read_text_file(path, buf, sizeof buf)) {
+            const char* s = buf;
+            while (*s && (*s < '0' || *s > '9')) s++;
+            if (*s) leader = (uint32_t)strtol(s, NULL, 10);     // lowest sibling = the core's primary thread
+        }
+        out[n].cpu_index = (uint32_t)cpu;
+        out[n].core_id = leader;
+        out[n].smt = ((uint32_t)cpu != leader);
+        out[n].type = (hybrid && !perf[cpu]) ? CORE_TYPE_ECORE : CORE_TYPE_PCORE;
+        n++;
+    }
+    return n;
+}
+
+void pool_bind_thread_affinity(size_t cpu_index) {
+    if (cpu_index >= CPU_SETSIZE) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET((int)cpu_index, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);     // best effort
+}
+
+#elif defined(PCCORE_OS_WINDOWS)
+static size_t detect_cpus(CpuDesc* out, size_t max) {
+    size_t n = 0;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    BYTE* buf = (len && GetLastError() == ERROR_INSUFFICIENT_BUFFER) ? (BYTE*)malloc(len) : NULL;
+
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                                (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        bool have_mask = (GetActiveProcessorGroupCount() == 1) &&
+                         GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
+
+        // EfficiencyClass: higher = faster. Homogeneous CPUs (Ryzen, non-hybrid Intel) report one class.
+        BYTE max_class = 0;
+        for (BYTE* p = buf; p < buf + len; p += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p)->Size) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p;
+            if (e->Relationship == RelationProcessorCore && e->Processor.EfficiencyClass > max_class)
+                max_class = e->Processor.EfficiencyClass;
+        }
+
+        uint32_t core_counter = 0;
+        for (BYTE* p = buf; p < buf + len; p += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p)->Size) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p;
+            if (e->Relationship != RelationProcessorCore) continue;
+
+            GROUP_AFFINITY ga = e->Processor.GroupMask[0];
+            bool first = true;
+            for (unsigned bit = 0; bit < 64 && n < max; bit++) {
+                if (!((ga.Mask >> bit) & 1)) continue;
+                if (have_mask && ga.Group == 0 && !((proc_mask >> bit) & 1)) continue;
+                out[n].cpu_index = (uint32_t)ga.Group * 64u + bit;
+                out[n].core_id = core_counter;
+                out[n].smt = !first;
+                out[n].type = (e->Processor.EfficiencyClass == max_class) ? CORE_TYPE_PCORE : CORE_TYPE_ECORE;
+                first = false;
+                n++;
+            }
+            core_counter++;
+        }
+    }
+    free(buf);
+
+    if (n == 0) {                                   // fallback: treat every CPU as a plain fast core
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        for (DWORD i = 0; i < si.dwNumberOfProcessors && n < max && i < 64; i++) {
+            out[n].cpu_index = i; out[n].core_id = i; out[n].smt = false; out[n].type = CORE_TYPE_PCORE; n++;
+        }
+    }
+    return n;
+}
+
+void pool_bind_thread_affinity(size_t cpu_index) {
+    GROUP_AFFINITY ga;
+    memset(&ga, 0, sizeof ga);
+    ga.Group = (WORD)(cpu_index / 64);
+    ga.Mask = (KAFFINITY)1 << (cpu_index % 64);
+    (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL);        // best effort
+}
+#endif
+
+// ------------------------------------------------------------------ worker
+typedef struct { Thrd* pool; size_t id; } WorkerInit;
 
 #if defined(PCCORE_OS_WINDOWS)
 static DWORD WINAPI worker_thread_entry(LPVOID arg)
-#elif defined(PCCORE_OS_LINUX)
+#else
 static void* worker_thread_entry(void* arg)
 #endif
 {
-    WorkerInit* init = (WorkerInit*) arg;
+    WorkerInit* init = (WorkerInit*)arg;
     Thrd* pool = init->pool;
-    size_t thread_id = init->id;
-    g_worker_thread_id = thread_id;
-    g_worker_pool = pool;
-#if defined(PCCORE_OS_WINDOWS)
-    pool->info[thread_id].os_tid = GetCurrentThreadId();
-#elif defined(PCCORE_OS_LINUX)
-    pool->info[thread_id].os_tid = (native_thread_id_t)syscall(SYS_gettid);
-#endif
+    const size_t tid = init->id;
     free(init);
 
-    pool_bind_thread_affinity(pool->info[thread_id].core_id);
-    const bool is_p_core = (pool->info[thread_id].core_type == CORE_TYPE_PCORE);
-    const CoreType own = is_p_core ? CORE_TYPE_PCORE : CORE_TYPE_ECORE;
-    uint32_t pde_gen = 0;                      // generation starts at 0; first round makes it 1
+    g_worker_pool = pool;
+    g_worker_thread_id = tid;
+#if defined(PCCORE_OS_LINUX)
+    pool->info[tid].os_tid = (pid_t)syscall(SYS_gettid);
+#else
+    pool->info[tid].os_tid = GetCurrentThreadId();
+#endif
+    if (!(pool->flags & POOL_FLAG_NO_AFFINITY)) pool_bind_thread_affinity(pool->info[tid].cpu_index);
 
-    while (!atomic_load_explicit(ATOMIC_PTR(&pool->shutdown), memory_order_acquire)) {
+    const CoreType me = pool->info[tid].core_type;
+    const bool is_p = (me == CORE_TYPE_PCORE);
+    WakeSlot* slot = &pool->wake[me];
+    uint32_t pde_gen = 0;
 
-        // 1. PDE round: run once per generation, then go back to normal work
-        uint32_t gen = atomic_load_explicit(ATOMIC_PTR(&pool->pde.generation), memory_order_acquire);
+    while (!LD(&pool->shutdown, memory_order_acquire)) {
+
+        // 1. PDE round: once per generation
+        uint32_t gen = LD(&pool->pde.generation, memory_order_acquire);
         if (gen != pde_gen) {
             pde_gen = gen;
-            pde_run_chunk(pool, thread_id);
+            pde_run_chunk(pool, tid);
             continue;
         }
 
         // 2. DAG / work stealing
-        TaskHandle* task = find_task(pool, is_p_core);
-        if (task) {
-            execute_task_handle(task);
-            continue;
-        }
+        TaskHandle* task = find_task(pool, is_p);
+        if (task) { execute_task_handle(task); continue; }
 
-        // 3. P-cores spin briefly on their own queues before sleeping
-        if (is_p_core) {
+        // 3. fast cores spin a little before sleeping
+        if (is_p) {
             for (uint32_t spin = 0; spin < 2500 && !task; spin++) {
                 cpu_relax();
-                task = pop_any_prio(pool, own);
+                task = pop_prio_range(pool, CORE_TYPE_PCORE, 0);
+                if (!task && (spin & 63) == 63 && LD(&pool->pde.generation, memory_order_relaxed) != pde_gen) break;
             }
-            if (task) {
-                execute_task_handle(task);
-                continue;
-            }
+            if (task) { execute_task_handle(task); continue; }
         }
 
-        // 4. Sleep. Every wake condition is rechecked under the lock.
-        native_mutex_lock(&pool->wake_lock);
-        if (atomic_load_explicit(ATOMIC_PTR(&pool->shutdown), memory_order_acquire) ||
-            atomic_load_explicit(ATOMIC_PTR(&pool->pde.generation), memory_order_acquire) != pde_gen) {
-            native_mutex_unlock(&pool->wake_lock);
-            continue;
-        }
-        task = find_task(pool, is_p_core);
-        if (task) {
-            native_mutex_unlock(&pool->wake_lock);
-            execute_task_handle(task);
-            continue;
-        }
-        native_cond_wait(&pool->wake_signals, &pool->wake_lock);
-        native_mutex_unlock(&pool->wake_lock);
+        // 4. sleep, with every wake condition re-checked after announcing ourselves
+        int32_t seq = LD(&slot->seq, memory_order_acquire);
+        FADD(&slot->sleepers, 1, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
+
+        task = NULL;
+        bool no_need_to_sleep = LD(&pool->shutdown, memory_order_acquire) ||
+                                LD(&pool->pde.generation, memory_order_acquire) != pde_gen ||
+                                (task = find_task(pool, is_p)) != NULL;
+        if (!no_need_to_sleep) sys_futex_wait(&slot->seq, seq);
+        FSUB(&slot->sleepers, 1, memory_order_relaxed);
+
+        if (task) execute_task_handle(task);
     }
 
 #if defined(PCCORE_OS_WINDOWS)
     return 0;
-#elif defined(PCCORE_OS_LINUX)
+#else
     return NULL;
 #endif
 }
 
-/* ------------------------------------------------------------------------- */
-/* Allocation helpers                                                        */
-/* ------------------------------------------------------------------------- */
+// ------------------------------------------------------------------ lifecycle
+Thrd* pool_make(void) { return pool_create_ex(0, 0); }
+Thrd* pool_create(size_t thread_count) { return pool_create_ex(thread_count, 0); }
 
-static void* aligned_alloc_cl(size_t size) {
-    if (size == 0) return NULL;
-#if defined(PCCORE_OS_WINDOWS)
-    return _aligned_malloc(size, CL);
-#elif defined(PCCORE_OS_LINUX)
-    void* ptr = NULL;
-    if (posix_memalign(&ptr, CL, size) != 0) return NULL;
-    return ptr;
-#endif
+size_t pool_thread_count(const Thrd* pool) { return pool ? pool->thread_count : 0; }
+const ThreadInfo* pool_thread_info(const Thrd* pool, size_t i) {
+    return (pool && i < pool->thread_count) ? &pool->info[i] : NULL;
 }
 
-static void aligned_free_cl(void* ptr) {
-#if defined(PCCORE_OS_WINDOWS)
-    _aligned_free(ptr);
-#elif defined(PCCORE_OS_LINUX)
-    free(ptr);
-#endif
-}
-
-static void destroy_pool_sync(Thrd* pool) {
-    native_cond_destroy(&pool->wake_signals);
-    native_mutex_destroy(&pool->wake_lock);
-    native_cond_destroy(&pool->pde.dispath_signals);
-    native_mutex_destroy(&pool->pde.dispath_lock);
-    native_mutex_destroy(&pool->pde.call_lock);
-}
-
-static void join_workers(Thrd* pool, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-#if defined(PCCORE_OS_WINDOWS)
-        (void)WaitForSingleObject(pool->threads[i], INFINITE);
-        CloseHandle(pool->threads[i]);
-#elif defined(PCCORE_OS_LINUX)
-        (void)pthread_join(pool->threads[i], NULL);
-#endif
+// fills pool->info[] from the selected CPUs
+static void pool_apply_topology(Thrd* pool, const CpuDesc* cpus, size_t count) {
+    pool->thread_count = count;
+    for (size_t i = 0; i < count; i++) {
+        pool->info[i].thread_id = i;
+        pool->info[i].cpu_index = cpus[i].cpu_index;
+        pool->info[i].core_id = cpus[i].core_id;
+        pool->info[i].core_type = cpus[i].type;
+        pool->info[i].is_smt_thread = cpus[i].smt;
+        pool->info[i].os_tid = 0;
     }
 }
 
-/* ------------------------------------------------------------------------- */
-/* Public API: lifecycle                                                     */
-/* ------------------------------------------------------------------------- */
+Thrd* pool_create_ex(size_t thread_count, unsigned flags) {
+    CpuDesc cpus[MAX_DETECT_CPUS];
+#ifdef PCCORE_TEST_DETECT                       // test hook: inject a synthetic topology
+    size_t n = PCCORE_TEST_DETECT(cpus, MAX_DETECT_CPUS);
+#else
+    size_t n = detect_cpus(cpus, MAX_DETECT_CPUS);
+#endif
+    size_t count = topology_select(cpus, n, thread_count, flags);
+    if (count == 0) return NULL;
 
-[[nodiscard]] Thrd* pool_create(size_t thread_count) {
-    if (thread_count == 0 || thread_count > TOTAL_HARDWARE_THREADS)
-        return NULL;
-
-    Thrd* pool = aligned_alloc_cl(sizeof(*pool));
+    Thrd* pool = (Thrd*)pc_aligned_alloc(CL, sizeof(Thrd));
     if (!pool) return NULL;
-    memset(pool, 0, sizeof(*pool));          // also marks every arena slot FREE
+    memset(pool, 0, sizeof(Thrd));              // zero = every arena slot FREE
+    pool->flags = flags;
+    pool_apply_topology(pool, cpus, count);
 
-    pool->thread_count = thread_count;
-    atomic_init(ATOMIC_PTR(&pool->shutdown), false);
-    atomic_init(ATOMIC_PTR(&pool->memory_arena.arena_idx), 0);
-
-    for (size_t p = 0; p < TASK_PRIO_COUNT; ++p) {
+    for (int p = 0; p < TASK_PRIO_COUNT; p++) {
         init_mpmc_queue(&pool->p_queue[p]);
         init_mpmc_queue(&pool->e_queue[p]);
     }
+    dep_pool_init(pool);
 
-    for (size_t i = 0; i < TQ_CAPACITY * 2; ++i) {
-        TaskHandle* task = &pool->memory_arena.pool_arena[i];
-        atomic_init(ATOMIC_PTR(&task->dependency_count), 0);
-        atomic_init(ATOMIC_PTR(&task->dependents_head), NULL);
-        atomic_init(ATOMIC_PTR(&task->active), 0);
-        atomic_init(ATOMIC_PTR(&task->submit_state), 0);
-        atomic_init(ATOMIC_PTR(&task->state), TASK_STATE_FREE);
-    }
-
-    atomic_init(ATOMIC_PTR(&pool->pde.pending_workers), 0);
-    atomic_init(ATOMIC_PTR(&pool->pde.generation), 0);
-    atomic_init(ATOMIC_PTR(&pool->pde.barrier.futex_val), 0);
-    atomic_init(ATOMIC_PTR(&pool->pde.barrier.in_barrier), 0);
-    atomic_init(ATOMIC_PTR(&pool->pde.barrier.out_barrier), 0);
-    pool->pde.barrier.total_thread = 0;
-
-    native_mutex_init(&pool->wake_lock);
-    native_cond_init(&pool->wake_signals);
-    native_mutex_init(&pool->pde.dispath_lock);
-    native_cond_init(&pool->pde.dispath_signals);
-    native_mutex_init(&pool->pde.call_lock);
-
-    init_topology_info(pool);
-
-    size_t created = 0;
-    for (size_t i = 0; i < thread_count; ++i) {
-        WorkerInit* init = malloc(sizeof(*init));
-        if (!init) break;
-        init->pool = pool;
-        init->id = i;
-
+    for (size_t i = 0; i < count; i++) {
+        WorkerInit* init = (WorkerInit*)malloc(sizeof(WorkerInit));
+        bool ok = (init != NULL);
+        if (ok) {
+            init->pool = pool;
+            init->id = i;
 #if defined(PCCORE_OS_WINDOWS)
-        pool->threads[i] = CreateThread(
-            NULL, 0, worker_thread_entry, init, 0, NULL);
-        if (!pool->threads[i]) {
-            free(init);
-            break;
-        }
-#elif defined(PCCORE_OS_LINUX)
-        if (pthread_create(&pool->threads[i], NULL, worker_thread_entry, init) != 0) {
-            free(init);
-            break;
-        }
+            pool->threads[i] = CreateThread(NULL, 0, worker_thread_entry, init, 0, NULL);
+            ok = (pool->threads[i] != NULL);
+#else
+            ok = (pthread_create(&pool->threads[i], NULL, worker_thread_entry, init) == 0);
 #endif
-        ++created;
+            if (!ok) free(init);
+        }
+        if (!ok) {
+            pool->thread_count = i;             // only join the threads that really started
+            pool_destroy(pool);
+            return NULL;
+        }
     }
-
-    if (created != thread_count) {
-        atomic_store_explicit(ATOMIC_PTR(&pool->shutdown), true, memory_order_release);
-        pool_wake_all(pool);
-        join_workers(pool, created);         // only join the threads that really started
-        destroy_pool_sync(pool);
-        aligned_free_cl(pool);
-        return NULL;
-    }
-
     return pool;
-}
-
-Thrd* pool_make(void) {
-    size_t detected = TOTAL_HARDWARE_THREADS;
-#if defined(PCCORE_OS_LINUX)
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-        const int allowed_count = CPU_COUNT(&allowed);
-        if (allowed_count > 0 && (size_t)allowed_count < detected)
-            detected = (size_t)allowed_count;
-    } else {
-        const long online = sysconf(_SC_NPROCESSORS_ONLN);
-        if (online > 0 && (size_t)online < detected) detected = (size_t)online;
-    }
-#elif defined(PCCORE_OS_WINDOWS)
-    SYSTEM_INFO info;
-    GetSystemInfo(&info);
-    if (info.dwNumberOfProcessors > 0 &&
-        (size_t)info.dwNumberOfProcessors < detected) {
-        detected = (size_t)info.dwNumberOfProcessors;
-    }
-#endif
-    if (detected == 0) detected = 1;
-    return pool_create(detected);
 }
 
 void pool_destroy(Thrd* pool) {
     if (!pool) return;
 
-    atomic_store_explicit(ATOMIC_PTR(&pool->shutdown), true, memory_order_release);
-    pool_wake_all(pool);                     // under wake_lock, so a sleeper can't miss it
-    join_workers(pool, pool->thread_count);
+    ST(&pool->shutdown, true, memory_order_seq_cst);
+    for (int t = 0; t < 2; t++) {               // unconditional: shutdown is rechecked after sleepers++ so none is missed
+        FADD(&pool->wake[t].seq, 1, memory_order_seq_cst);
+        sys_futex_wake(&pool->wake[t].seq, INT32_MAX);
+    }
+    // a PDE caller blocked on busy/pending is the caller's bug; nothing to do for it here
 
-    destroy_pool_sync(pool);
-    aligned_free_cl(pool);
+    for (size_t i = 0; i < pool->thread_count; i++) {
+#if defined(PCCORE_OS_WINDOWS)
+        WaitForSingleObject(pool->threads[i], INFINITE);
+        CloseHandle(pool->threads[i]);
+#else
+        pthread_join(pool->threads[i], NULL);
+#endif
+    }
+    pc_aligned_free(pool);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Public API: tasks / DAG                                                   */
-/* ------------------------------------------------------------------------- */
-
-[[nodiscard]] TaskHandle* pool_create_task_ex(
-    Thrd* pool,
-    TaskFunc func,
-    void* arg,
-    TaskPriority prio,
-    CoreType target) {
-
-    if (!pool || !func ||
-        prio < TASK_PRIO_CRITICAL || prio >= TASK_PRIO_COUNT ||
-        (target != CORE_TYPE_PCORE && target != CORE_TYPE_ECORE) ||
-        atomic_load_explicit(ATOMIC_PTR(&pool->shutdown), memory_order_acquire)) {
-        return NULL;
-    }
-
-    TaskHandle* task = arena_alloc_task(pool);   // returned with dependency_count == 1 (submission hold)
+// ------------------------------------------------------------------ tasks
+TaskHandle* pool_create_task_ex(Thrd* pool, TaskFunc func, void* arg, TaskPriority prio, CoreType target) {
+    TaskHandle* task = arena_alloc_task(pool);  // dependency_count == 1 (submission hold)
     task->func = func;
     task->arg = arg;
     task->priority = prio;
@@ -727,397 +681,155 @@ void pool_destroy(Thrd* pool) {
     return task;
 }
 
-/*
- * Contract: call this BEFORE either task is submitted (single-threaded graph build).
- * `dependent` runs only after `parent` finished. Edges added after submission
- * are rejected silently, because the task may already be running or recycled.
- */
-void pool_add_dependency(TaskHandle* parent, TaskHandle* dependent) {
-    if (!parent || !dependent || parent == dependent ||
-        parent->pool == NULL || parent->pool != dependent->pool) {
-        return;
-    }
-
-    if (atomic_load_explicit(ATOMIC_PTR(&parent->submit_state), memory_order_acquire) != 0 ||
-        atomic_load_explicit(ATOMIC_PTR(&dependent->submit_state), memory_order_acquire) != 0) {
-        return;
-    }
-
-    DependencyNode* node = malloc(sizeof(*node));
-    if (!node) abort(); /* This API has no error return; fail rather than corrupt the DAG. */
+bool pool_add_dependency(TaskHandle* parent, TaskHandle* dependent) {
+    if (!parent || !dependent) return false;
+    DependencyNode* node = dep_node_alloc(parent->pool);
+    if (!node) return false;
     node->task = dependent;
 
-    atomic_fetch_add_explicit(
-        ATOMIC_PTR(&dependent->dependency_count), 1, memory_order_relaxed);
+    FADD(&dependent->dependency_count, 1, memory_order_relaxed);
 
-    DependencyNode* head = atomic_load_explicit(
-        ATOMIC_PTR(&parent->dependents_head), memory_order_relaxed);
+    DependencyNode* old_head = LD(&parent->dependents_head, memory_order_relaxed);
     do {
-        node->next = head;
-    } while (!atomic_compare_exchange_weak_explicit(
-        ATOMIC_PTR(&parent->dependents_head), &head, node,
-        memory_order_release, memory_order_relaxed));
+        node->next = old_head;
+    } while (!CAS_W(&parent->dependents_head, &old_head, node, memory_order_release, memory_order_relaxed));
+    return true;
 }
 
-void pool_submit_task(
-    TaskHandle* task,
-    pc_counter_t* counter,
-    _Atomic(void*)* future_out) {
-
-    if (!task || !task->pool) return;
-
-    uint32_t expected_submit_state = 0;
-    if (!atomic_compare_exchange_strong_explicit(
-            ATOMIC_PTR(&task->submit_state), &expected_submit_state, 1,
-            memory_order_acq_rel, memory_order_acquire)) {
-        return; /* A task can be submitted only once. */
-    }
-
-    /* Keep the handle alive while we release the hold and possibly schedule it. */
-    atomic_fetch_add_explicit(ATOMIC_PTR(&task->active), 1, memory_order_relaxed);
+void pool_submit_task(TaskHandle* task, pc_counter_t* counter, _Atomic(void*)* future_out) {
     task->counter = counter;
     task->feature_result = future_out;
-    if (counter) {
-        atomic_fetch_add_explicit(ATOMIC_PTR(counter), 1, memory_order_relaxed);
-    }
+    if (counter) FADD(counter, 1, memory_order_relaxed);
 
-    atomic_store_explicit(ATOMIC_PTR(&task->state), TASK_STATE_WAITING_DEP, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&task->submit_state), 2, memory_order_release);
-
-    /* Release the submission hold. Whoever takes the count 1 -> 0 schedules the task, exactly once. */
-    if (atomic_fetch_sub_explicit(
-            ATOMIC_PTR(&task->dependency_count), 1, memory_order_acq_rel) == 1) {
-        schedule_task(task);
-    }
-    task_release_reference(task);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Waiting                                                                   */
-/* ------------------------------------------------------------------------- */
-
-void pool_wait(pc_counter_t* counter) {
-    if (!counter) return;
-
-    for (;;) {
-        const int32_t value = atomic_load_explicit(ATOMIC_PTR(counter), memory_order_acquire);
-        if (value <= 0) return;
-        sys_futex_wait(counter, value);      // woken when the counter reaches 0
-    }
-}
-
-void pool_wait_active(Thrd* pool, pc_counter_t* counter) {
-    if (!counter) return;
-
-    /* Outside callers sleep on the futex; a worker must help instead of blocking itself. */
-    if (!pool || !on_pool_worker(pool)) {
-        pool_wait(counter);
-        return;
-    }
-
-    const bool is_p_core =
-        pool->info[g_worker_thread_id].core_type == CORE_TYPE_PCORE;
-    uint32_t spin_count = 0;
-
-    while (atomic_load_explicit(ATOMIC_PTR(counter), memory_order_acquire) > 0) {
-        TaskHandle* task = find_task(pool, is_p_core);
-        if (task) {
-            execute_task_handle(task);
-            spin_count = 0;
-            continue;
-        }
-
-        if (++spin_count > 4096) {
-            os_yield();
-            spin_count = 0;
-        } else {
-            cpu_relax();
-        }
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* Simple submit / fork / direct DAG                                         */
-/* ------------------------------------------------------------------------- */
-
-struct SimpleTaskPayload {
-    void (*function)(void*);
-    void* args;
-};
-
-static void* run_simple_task(TaskHandle* self, void* arg) {
-    (void)self;
-    struct SimpleTaskPayload* payload = arg;
-    if (payload) {
-        payload->function(payload->args);
-        free(payload);
-    }
-    return NULL;
-}
-
-void pool_submit(Thrd* pool, void (*func)(void*), void* args, pc_counter_t* counter) {
-    if (!pool || !func) return;
-
-    struct SimpleTaskPayload* payload = malloc(sizeof(*payload));
-    if (!payload) abort();
-    payload->function = func;
-    payload->args = args;
-
-    TaskHandle* task = pool_create_task_ex(
-        pool, run_simple_task, payload, TASK_PRIO_NORMAL, CORE_TYPE_PCORE);
-    if (!task) {
-        free(payload);
-        return;
-    }
-    pool_submit_task(task, counter, NULL);
-}
-
-/*
- * Forks children of a running task. Children share the parent's counter and each
- * holds a reference on the parent, so the parent's handle outlives them.
- * Non-blocking: wait with pool_wait / pool_wait_active on the parent's counter.
- */
-void pool_fork_active(
-    TaskHandle* parent_task,
-    TaskFunc sub_func,
-    void** arg_array,
-    size_t subtask_count) {
-
-    if (!parent_task || !parent_task->pool || !sub_func ||
-        atomic_load_explicit(ATOMIC_PTR(&parent_task->state), memory_order_acquire) != TASK_STATE_EXCUTING) {
-        return;
-    }
-
-    for (size_t i = 0; i < subtask_count; ++i) {
-        void* arg = arg_array ? arg_array[i] : NULL;
-        TaskHandle* child = pool_create_task_ex(
-            parent_task->pool, sub_func, arg,
-            parent_task->priority, parent_task->target_core);
-        if (!child) continue;
-
-        child->parent = parent_task;
-        atomic_fetch_add_explicit(ATOMIC_PTR(&parent_task->active), 1, memory_order_relaxed);
-        pool_submit_task(child, parent_task->counter, NULL);
-    }
-}
-
-static void task_vector_push(TaskHandle*** items, size_t* count, size_t* capacity, TaskHandle* task) {
-    if (*count == *capacity) {
-        const size_t next_capacity = (*capacity == 0) ? 64 : (*capacity * 2);
-        if (next_capacity < *capacity || next_capacity > SIZE_MAX / sizeof(**items))
-            abort();
-        TaskHandle** next = realloc(*items, next_capacity * sizeof(**items));
-        if (!next) abort();
-        *items = next;
-        *capacity = next_capacity;
-    }
-    (*items)[(*count)++] = task;
+    // Release the submission hold. Whoever takes the count 1 -> 0 schedules the task, exactly once.
+    if (FSUB(&task->dependency_count, 1, memory_order_acq_rel) == 1) schedule_task(task);
 }
 
 void pool_pcore_dag_excute_direct(TaskHandle* root_task, pc_counter_t* counter) {
-    if (!root_task || !root_task->pool || !counter ||
-        atomic_load_explicit(ATOMIC_PTR(&root_task->submit_state), memory_order_acquire) != 0) {
-        return;
-    }
-
-    /*
-     * Submit the whole reachable DAG in phases:
-     *   1. claim + count every node (counter covers all descendants up front),
-     *   2. publish them as submitted,
-     *   3. release every submission hold; zero-dependency nodes start running.
-     * This keeps the counter from reaching zero while descendants are still
-     * being discovered.
-     */
-    TaskHandle** stack = NULL;
-    TaskHandle** claimed = NULL;
-    size_t stack_count = 0, stack_capacity = 0;
-    size_t claimed_count = 0, claimed_capacity = 0;
-    Thrd* pool = root_task->pool;
-
-    task_vector_push(&stack, &stack_count, &stack_capacity, root_task);
-    while (stack_count != 0) {
-        TaskHandle* task = stack[--stack_count];
-        if (!task || task->pool != pool) continue;
-
-        uint32_t expected = 0;
-        if (!atomic_compare_exchange_strong_explicit(
-                ATOMIC_PTR(&task->submit_state), &expected, 1,
-                memory_order_acq_rel, memory_order_acquire)) {
-            continue; /* Already visited, or submitted through another API. */
-        }
-
-        atomic_fetch_add_explicit(ATOMIC_PTR(&task->active), 1, memory_order_relaxed);
-        task->counter = counter;
-        task->feature_result = NULL;
-        atomic_fetch_add_explicit(ATOMIC_PTR(counter), 1, memory_order_relaxed);
-        task_vector_push(&claimed, &claimed_count, &claimed_capacity, task);
-
-        DependencyNode* node = atomic_load_explicit(
-            ATOMIC_PTR(&task->dependents_head), memory_order_acquire);
-        while (node) {
-            task_vector_push(&stack, &stack_count, &stack_capacity, node->task);
-            node = node->next;
-        }
-    }
-
-    for (size_t i = 0; i < claimed_count; ++i) {
-        atomic_store_explicit(ATOMIC_PTR(&claimed[i]->state), TASK_STATE_WAITING_DEP, memory_order_relaxed);
-        atomic_store_explicit(ATOMIC_PTR(&claimed[i]->submit_state), 2, memory_order_release);
-    }
-    for (size_t i = 0; i < claimed_count; ++i) {
-        if (atomic_fetch_sub_explicit(
-                ATOMIC_PTR(&claimed[i]->dependency_count), 1, memory_order_acq_rel) == 1) {
-            schedule_task(claimed[i]);
-        }
-    }
-    for (size_t i = 0; i < claimed_count; ++i) {
-        task_release_reference(claimed[i]);
-    }
-
-    free(stack);
-    free(claimed);
-    pool_wait_active(pool, counter);
+    if (!root_task) return;
+    root_task->counter = counter;
+    if (counter) FADD(counter, 1, memory_order_relaxed);
+    if (FSUB(&root_task->dependency_count, 1, memory_order_acq_rel) == 1) execute_task_handle(root_task);
 }
 
-/* ------------------------------------------------------------------------- */
-/* FFI bridge                                                                */
-/* ------------------------------------------------------------------------- */
+void pool_submit(Thrd* pool, void (*func)(void*), void* args, pc_counter_t* counter) {
+    TaskHandle* task = pool_create_task_ex(pool, NULL, args, TASK_PRIO_NORMAL, CORE_TYPE_PCORE);
+    task->simple_func = func;
+    pool_submit_task(task, counter, NULL);
+}
 
-[[nodiscard]] FFMContext* ffi_create_context(void* java_in, void* java_out, size_t size) {
-    FFMContext* ctx = calloc(1, sizeof(*ctx));
+void pool_wait(pc_counter_t* counter) {
+    if (!counter) return;
+    int32_t val;
+    while ((val = LD(counter, memory_order_acquire)) > 0) sys_futex_wait(counter, val);
+}
+
+void pool_wait_active(Thrd* pool, pc_counter_t* counter) {
+    if (!pool || !counter) return;
+    help_until_zero(pool, counter);
+}
+
+void pool_fork_active(TaskHandle* parent_task, TaskFunc sub_func, void** arg_array, size_t subtask_count) {
+    if (!parent_task || subtask_count == 0) return;
+    Thrd* pool = parent_task->pool;
+    ST(&parent_task->active, (int32_t)subtask_count, memory_order_relaxed);
+
+    for (size_t i = 0; i < subtask_count; i++) {
+        TaskHandle* sub = pool_create_task_ex(pool, sub_func, arg_array[i], parent_task->priority, CORE_TYPE_PCORE);
+        sub->parent = parent_task;
+        pool_submit_task(sub, NULL, NULL);
+    }
+    help_until_zero(pool, &parent_task->active);
+}
+
+bool pool_pop_task(Thrd* pool, TaskHandle** out_task) {
+    if (!pool || !out_task) return false;
+    TaskHandle* t = find_task(pool, true);
+    if (!t) return false;
+    *out_task = t;
+    return true;
+}
+
+// ------------------------------------------------------------------ PDE API
+void pool_pde_parallel(Thrd* pool, size_t total_element, ParallelFunc func, void* user_data) {
+    if (!pool || !func || total_element == 0) return;
+    if (g_worker_pool == pool) abort();         // would wait for itself
+
+    const size_t tc = pool->thread_count;
+    const size_t chunk = (total_element + tc - 1) / tc;
+    const size_t participating = (total_element + chunk - 1) / chunk;   // workers that actually get a range
+
+    // one round at a time (futex wait, no OS mutex)
+    for (;;) {
+        int32_t expected = 0;
+        if (CAS_S(&pool->pde.busy, &expected, 1, memory_order_acq_rel, memory_order_relaxed)) break;
+        sys_futex_wait(&pool->pde.busy, 1);
+    }
+
+    pool->pde.func = func;
+    pool->pde.user_data = user_data;
+    pool->pde.total_elements = total_element;
+    pool->pde.barrier.total_thread = participating;
+    ST(&pool->pde.barrier.in_barrier, (size_t)0, memory_order_relaxed);
+    ST(&pool->pde.pending_workers, (int32_t)tc, memory_order_relaxed);
+    FADD(&pool->pde.generation, 1, memory_order_release);
+
+    wake_all(pool);
+
+    int32_t v;
+    while ((v = LD(&pool->pde.pending_workers, memory_order_acquire)) > 0)
+        sys_futex_wait(&pool->pde.pending_workers, v);
+
+    ST(&pool->pde.busy, 0, memory_order_release);
+    sys_futex_wake(&pool->pde.busy, 1);
+}
+
+// Reusable barrier: futex_val is a generation counter, so a fast thread entering the next
+// barrier can't confuse a slow waiter from the previous one.
+void pool_pde_barrier(ParallelRange* range) {
+    Barrier* b = &range->pool->pde.barrier;
+
+    int32_t gen = LD(&b->futex_val, memory_order_acquire);
+    size_t arrival = FADD(&b->in_barrier, 1, memory_order_acq_rel);
+
+    if (arrival == b->total_thread - 1) {
+        ST(&b->in_barrier, (size_t)0, memory_order_relaxed);
+        FADD(&b->futex_val, 1, memory_order_release);
+        sys_futex_wake(&b->futex_val, INT32_MAX);
+    } else {
+        while (LD(&b->futex_val, memory_order_acquire) == gen) {
+            sys_futex_wait(&b->futex_val, gen);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ FFI
+FFMContext* ffi_create_context(void* java_in, void* java_out, size_t size) {
+    FFMContext* ctx = (FFMContext*)malloc(sizeof(FFMContext));
     if (!ctx) return NULL;
 
     ctx->java_in_buffer = java_in;
     ctx->java_out_buffer = java_out;
     ctx->data_size = size;
+
+    // NOTE: this rounds UP inside the same buffer, so only data_size - (aligned - raw) bytes are usable from here.
+    uintptr_t raw = (uintptr_t)java_in;
+    ctx->pcore_aligned_ptr = (void*)((raw + (CL - 1)) & ~(uintptr_t)(CL - 1));
     ctx->flags = 0;
-
-    /* Own a real cache-line-aligned copy: every byte is usable. */
-    if (size != 0) {
-        ctx->pcore_aligned_ptr = aligned_alloc_cl(size);
-        if (!ctx->pcore_aligned_ptr) {
-            free(ctx);
-            return NULL;
-        }
-        if (java_in) memcpy(ctx->pcore_aligned_ptr, java_in, size);
-        else memset(ctx->pcore_aligned_ptr, 0, size);
-    }
-
     return ctx;
 }
 
-void ffi_bridge_free_context(FFMContext* ctx) {
-    if (!ctx) return;
-    aligned_free_cl(ctx->pcore_aligned_ptr);
-    free(ctx);
-}
+void ffi_bridge_free_context(FFMContext* ctx) { free(ctx); }
 
-void pool_submit_ffi_dag_pipeline(
-    Thrd* pool,
-    FFMContext* ffi_ctx,
-    TaskFunc pcore_compute_func,
-    pc_counter_t* counter) {
-
-    if (!pool || !ffi_ctx || !pcore_compute_func) return;
-
-    TaskHandle* task = pool_create_task_ex(
-        pool, pcore_compute_func, ffi_ctx, TASK_PRIO_HIGH, CORE_TYPE_PCORE);
-    if (!task) return;
-    pool_submit_task(task, counter, NULL);
-}
-
-/* ------------------------------------------------------------------------- */
-/* PDE (parallel data execution): caller side                                */
-/* ------------------------------------------------------------------------- */
-
-void pool_pde_parallel(
-    Thrd* pool,
-    size_t total_element,
-    ParallelFunc func,
-    void* user_data) {
-
-    if (!pool || !func || total_element == 0 ||
-        atomic_load_explicit(ATOMIC_PTR(&pool->shutdown), memory_order_acquire)) {
-        return;
+bool pool_submit_ffi_dag_pipeline(Thrd* pool, FFMContext* ffi_ctx, TaskFunc pcore_compute_func, pc_counter_t* counter) {
+    TaskHandle* prep = pool_create_task_ex(pool, NULL, ffi_ctx, TASK_PRIO_HIGH, CORE_TYPE_ECORE);
+    TaskHandle* comp = pool_create_task_ex(pool, pcore_compute_func, ffi_ctx, TASK_PRIO_CRITICAL, CORE_TYPE_PCORE);
+    if (!pool_add_dependency(prep, comp)) {     // before prep is submitted
+        arena_free_task(prep);
+        arena_free_task(comp);
+        return false;
     }
-
-    /* Calling the dispatcher from one of its own workers would self-deadlock. */
-    if (on_pool_worker(pool)) {
-        ParallelRange range = {
-            .start_idx = 0,
-            .end_idx = total_element,
-            .thread_id = g_worker_thread_id,
-            .user_data = user_data,
-            .pool = pool
-        };
-        ++g_serial_pde_depth;
-        func(&range); /* Nested PDE falls back to a serial range on this worker. */
-        --g_serial_pde_depth;
-        return;
-    }
-
-    /* call_lock serialises whole rounds so two callers cannot overlap. */
-    native_mutex_lock(&pool->pde.call_lock);
-
-    const size_t tc = pool->thread_count;
-    const size_t chunk = 1 + (total_element - 1) / tc;
-
-    pool->pde.func = func;
-    pool->pde.user_data = user_data;
-    pool->pde.total_elements = total_element;
-    pool->pde.barrier.total_thread = 1 + (total_element - 1) / chunk;
-    atomic_store_explicit(ATOMIC_PTR(&pool->pde.barrier.in_barrier), 0, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&pool->pde.barrier.out_barrier), 0, memory_order_relaxed);
-    atomic_store_explicit(ATOMIC_PTR(&pool->pde.pending_workers), tc, memory_order_release);
-    atomic_fetch_add_explicit(ATOMIC_PTR(&pool->pde.generation), 1, memory_order_release);
-
-    pool_wake_all(pool);
-
-    native_mutex_lock(&pool->pde.dispath_lock);
-    while (atomic_load_explicit(ATOMIC_PTR(&pool->pde.pending_workers), memory_order_acquire) != 0) {
-        native_cond_wait(&pool->pde.dispath_signals, &pool->pde.dispath_lock);
-    }
-    native_mutex_unlock(&pool->pde.dispath_lock);
-
-    native_mutex_unlock(&pool->pde.call_lock);
-}
-
-// Reusable barrier. futex_val is a generation counter, so a fast thread entering the
-// next barrier can't confuse a slow waiter from the previous one.
-void pool_pde_barrier(ParallelRange* range) {
-    if (!range || !range->pool || g_serial_pde_depth != 0) return;
-
-    Barrier* barrier = &range->pool->pde.barrier;
-    const size_t participants = barrier->total_thread;
-    if (participants <= 1 || range->thread_id >= participants) return;
-
-    const int32_t generation = atomic_load_explicit(
-        ATOMIC_PTR(&barrier->futex_val), memory_order_acquire);
-
-    if (atomic_fetch_add_explicit(
-            ATOMIC_PTR(&barrier->in_barrier), 1, memory_order_acq_rel) + 1 == participants) {
-        atomic_store_explicit(ATOMIC_PTR(&barrier->in_barrier), 0, memory_order_relaxed);
-        atomic_fetch_add_explicit(ATOMIC_PTR(&barrier->futex_val), 1, memory_order_release);
-        sys_futex_wake((pc_counter_t*)&barrier->futex_val, INT32_MAX);
-        return;
-    }
-
-    while (atomic_load_explicit(
-            ATOMIC_PTR(&barrier->futex_val), memory_order_acquire) == generation) {
-        sys_futex_wait((pc_counter_t*)&barrier->futex_val, generation);
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* Manual pop / execute                                                      */
-/* ------------------------------------------------------------------------- */
-
-bool pool_pop_task(Thrd* pool, TaskHandle** out_task) {
-    if (!pool || !out_task) return false;
-    *out_task = find_task(pool, true);
-    return *out_task != NULL;
-}
-
-void pool_execute_task(TaskHandle* task) {
-    execute_task_handle(task);
+    pool_submit_task(comp, counter, NULL);      // either submit order is safe
+    pool_submit_task(prep, counter, NULL);
+    return true;
 }
