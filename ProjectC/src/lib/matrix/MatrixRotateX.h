@@ -3,7 +3,7 @@
 
 #include "Matrix.h"
 #include "MatrixFastMath.h"
-
+#include <xmmintrin.h>
 #include <immintrin.h>
 
 // ==========================================================
@@ -14,8 +14,8 @@ static inline Mat2x2 mat2x2_2d_rotate_x(float radians)
 {
     float c = fm_cos(radians); float s = fm_sin(radians);
     Mat2x2 res;
-    res.m[0] = c;    res.m[1] = s;
-    res.m[2] = -s;   res.m[3] = c;
+    res.m[0] = c;    res.m[1] = -s;
+    res.m[2] = s;    res.m[3] = c;
     return res;
 }
 
@@ -24,36 +24,18 @@ static inline Mat3x3 mat3x3_3d_rotate_x(float radians)
     float c = fm_cos(radians); float s = fm_sin(radians);
     Mat3x3 res;
     res.m[0] = 1.0f; res.m[1] = 0.0f; res.m[2] = 0.0f;
-    res.m[3] = 0.0f; res.m[4] = c;    res.m[5] = s;
-    res.m[6] = 0.0f; res.m[7] = -s;   res.m[8] = c;
+    res.m[3] = 0.0f; res.m[4] = c;    res.m[5] = -s;
+    res.m[6] = 0.0f; res.m[7] = s;    res.m[8] = c;
     return res;
 }
 
 static inline Mat3x1 mat3x1_3d_rotate_x(const Mat3x1* V, float radians) 
 {
     float c = fm_cos(radians); float s = fm_sin(radians);
-    // SSE nạp song song tọa độ [0.0, Z, Y, X]
-    __m128 v = _mm_set_ps(0.0f, V->m[2], V->m[1], V->m[0]);
-    __m128 cos_v = _mm_set1_ps(c);
-    __m128 sin_v = _mm_set1_ps(s);
-    
-    // Đảo cấu trúc tính toán trục Y và Z bằng xáo trộn thanh ghi (Permute/Shuffle)
-    // v_yz = [0.0, Y, Z, 0.0]
-    __m128 v_yz = _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 2, 0)); 
-    
-    // FMA tính toán song song: res = (v * cos) +/- (v_yz * sin)
-    __m128 m0 = _mm_mul_ps(v, cos_v);
-    __m128 m1 = _mm_mul_ps(v_yz, sin_v);
-    
-    float out_f[4];
-    _mm_storeu_ps(out_f, m0);
-    float out_f2[4];
-    _mm_storeu_ps(out_f2, m1);
-
     Mat3x1 res;
-    res.m[0] = V->m[0]; // Trục X giữ nguyên
-    res.m[1] = out_f[1] + out_f2[1]; // c * Y + s * Z
-    res.m[2] = out_f[2] - out_f2[2]; // c * Z - s * Y
+    res.m[0] = V->m[0];
+    res.m[1] = c * V->m[1] - s * V->m[2];
+    res.m[2] = s * V->m[1] + c * V->m[2];
     return res;
 }
 

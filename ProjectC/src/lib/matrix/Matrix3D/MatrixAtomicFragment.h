@@ -5,7 +5,7 @@
 #include <immintrin.h>
 #include "Matrix.h"
 
-#if defined(_STDC_VERSION__) && _STDC_VERSION__ >= 201112L
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
      #include <stdalign.h>
      #define ALIGN32 alignas(32)
 #elif defined(_MSC_VER)
@@ -14,32 +14,32 @@
      #define ALIGN32 __attribute__((aligned(32)))
 #endif
 
-typedef struct 
+typedef struct FragX1
 {
      float val;
      uint8_t x, y, z;
      uint8_t bit_index;
      uint32_t bitmask;
-} FragX1;
+};
 
-typedef struct ALIGN32
+typedef struct FragAtomic
 {
      __m256 vec;
      uint32_t indices[8];
      uint32_t batch_mask;
-} FragAtomic;
+};
 
 static inline uint8_t atomic_calc_bit_index(uint8_t x, uint8_t y, uint8_t z)
 {
      return x + (y * 3) + (z * 9);
 }
 
-static inline uint8_t atomic_calc_bitmask(uint8_t x, uint8_t y, uint8_t z)
+static inline uint32_t atomic_calc_bitmask(uint8_t x, uint8_t y, uint8_t z)
 {
      return (1U << atomic_calc_bit_index(x, y, z));
 }
 
-static inline FragX1 mat3x3x3_get_frag_atomic(Mat3x3x3* m, uint8_t x, uint8_t y, uint8_t z)
+static inline FragX1 mat3x3x3_get_frag_atomic(const Mat3x3x3* m, uint8_t x, uint8_t y, uint8_t z)
 {
      FragX1 frag;
      frag.x = x;
@@ -76,8 +76,8 @@ static inline FragAtomic mat3x3x3_get_frag_atomic_vec(const Mat3x3x3* m, const u
           ato.batch_mask |= (1U << bit_idx);
 
           uint8_t idx = mat3x3x3_index(x, y, z);
-          ato.indices[i] = arrays_idx;
-          byte_offset[i] = arrays_idx * sizeof(float);
+          ato.indices[i] = idx;
+          byte_offset[i] = (int32_t)(idx * sizeof(float));
      }
 
      __m256i v_offsets = _mm256_load_si256((const __m256i*)byte_offset);

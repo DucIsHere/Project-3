@@ -18,11 +18,11 @@ static inline float quantile(float* values, int length, float share) {
     return values[index];
 }
 
-static float smoothstep(float value, float from, float to) {
-    float t = max(0.0F, min(1.0F, (value - from) / (to - from)));
+static inline float smoothstep(float value, float from, float to) {
+    float t = fmaxf(0.0F, fminf(1.0F, (value - from) / (to - from)));
     return t * t * (3.0F - 2.0F * t);
 }
 
-float random(int seed, int gridX, int gridZ, int purpose) {
+static inline float lf_random(int seed, int gridX, int gridZ, int purpose) {
     return (valCoord2D(seed + purpose * 1013, gridX, gridZ) + 1.0f) * 0.5f;
 }

@@ -18,17 +18,12 @@ void at(Cell* nodes, int mapSize, float posX, float posY, height* out_pos) {
      float heightSW = nodes[nodeIndexNW + mapSize].height;
      float heightSE = nodes[nodeIndexNW + mapSize + 1].height;
 
-     if (out_pos->gradient_x) {
-          out_pos->gradient_x = (heightNE - heightNW) * (1.0f - y) + (heightSE - heightSW) * y;
-     }
-
-     if (out_pos->gradient_y) {
-          out_pos->gradient_y = (heightSW - heightNW) * (1.0f - x) + (heightSE - heightNE) * x;
-     }
-
-     if (out_pos->height) {
-          out_pos->height = heightNW * (1.0f - x) * (1.0f - y) + heightNE * x * (1.0f - y) + heightSW * y + heightSE * x * y;
-     }
+     out_pos->gradient_x = (heightNE - heightNW) * (1.0f - y) + (heightSE - heightSW) * y;
+     out_pos->gradient_y = (heightSW - heightNW) * (1.0f - x) + (heightSE - heightNE) * x;
+     out_pos->height = heightNW * (1.0f - x) * (1.0f - y)
+                     + heightNE * x * (1.0f - y)
+                     + heightSW * (1.0f - x) * y
+                     + heightSE * x * y;
 }
 
 void reset(height* nodes) {

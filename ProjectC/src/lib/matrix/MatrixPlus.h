@@ -1,5 +1,4 @@
-#ifndef MATRIX_PLUS_H
-#define MATRIX_PLUS_H
+#pragma once
 
 #include "Matrix.h"
 
@@ -135,5 +134,3 @@ static inline void mat_copy_rect(FloatMatrix* dest, int dest_x, int dest_y,
         memcpy(d_ptr, s_ptr, width * sizeof(float));
     }
 }
-
-#endif // MATRIX_PLUS_H

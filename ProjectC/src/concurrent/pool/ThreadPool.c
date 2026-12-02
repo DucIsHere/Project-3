@@ -7,15 +7,6 @@
 #include <malloc.h>
 #endif
 
-// ------------------------------------------------------------------ atomic shorthands
-#define LD(p, mo)              atomic_load_explicit(ATOMIC_PTR(p), mo)
-#define ST(p, v, mo)           atomic_store_explicit(ATOMIC_PTR(p), v, mo)
-#define FADD(p, v, mo)         atomic_fetch_add_explicit(ATOMIC_PTR(p), v, mo)
-#define FSUB(p, v, mo)         atomic_fetch_sub_explicit(ATOMIC_PTR(p), v, mo)
-#define XCHG(p, v, mo)         atomic_exchange_explicit(ATOMIC_PTR(p), v, mo)
-#define CAS_W(p, e, d, s, f)   atomic_compare_exchange_weak_explicit(ATOMIC_PTR(p), e, d, s, f)
-#define CAS_S(p, e, d, s, f)   atomic_compare_exchange_strong_explicit(ATOMIC_PTR(p), e, d, s, f)
-
 #define DEP_NIL 0xFFFFFFFFu
 #define NOT_A_WORKER ((size_t)-1)
 #define MAX_DETECT_CPUS 256

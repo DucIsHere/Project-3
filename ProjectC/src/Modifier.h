@@ -26,7 +26,7 @@ static inline float values(const Modifier* modi, float value) {
     } else {
         result = (value - modi->min) / modi->range;
     }
-    return modi->invert ? (1,0f - result) : result;
+    return modi->invert ? (1.0f - result) : result;
 }
 
 static inline float modify(const Modifier *modi, const Cell* cell, float value) {
