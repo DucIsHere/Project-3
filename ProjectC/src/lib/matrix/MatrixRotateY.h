@@ -109,7 +109,7 @@ static inline Mat2x3 mat2x3_3d_rotate_y(const Mat2x3* M, float radians)
     __m256 cos_v = _mm256_set1_ps(c);
     __m256 sin_v = _mm256_set1_ps(s);
     
-    __m256 res_row0 = _mm256_fsub_ps(_mm256_mul_ps(row0, cos_v), _mm256_mul_ps(row1, sin_v));
+    __m256 res_row0 = _mm256_sub_ps(_mm256_mul_ps(row0, cos_v), _mm256_mul_ps(row1, sin_v));
     
     float out_f[8];
     _mm256_storeu_ps(out_f, res_row0);
@@ -331,16 +331,24 @@ static inline Mat3x1 mat2x1_to_3x1_rotate_y(const Mat2x1* V, float height_y, flo
  */
 static inline Mat3x3 mat2x2_to_3x3_rotate_y(const Mat2x2* M, float radians) 
 {
-    Mat3x3 embedded = {0};
-    embedded.m[0] = M->m[0]; embedded.m[2] = M->m[1];
-    embedded.m[4] = 1.0f;    
-    embedded.m[6] = M->m[2]; embedded.m[8] = M->m[3];
-    
     float c = fm_cos(radians); float s = fm_sin(radians);
-    Mat3x3 res;
-    res.m[0] = embedded.m[0] * c; res.m[1] = 0.0f; res.m[2] = embedded.m[2] * c;
-    res.m[3] = 0.0f;              res.m[4] = 1.0f; res.m[5] = 0.0f;
-    res.m[6] = embedded.m[0] * -s;res.m[7] = 0.0f; res.m[8] = embedded.m[2] * -s;
+    Mat3x3 res = {0};
+    // M ban đầu là 2x2 trên mặt phẳng XZ (m[0]=xx, m[1]=xz, m[2]=zx, m[3]=zz)
+    // Sau khi xoay Y:
+    // row 0: [c*m00 - s*m10, 0, c*m01 - s*m11] -> [c*M->m[0] - s*M->m[2], 0, c*M->m[1] - s*M->m[3]]
+    // row 1: [0, 1, 0]
+    // row 2: [s*m00 + c*m10, 0, s*m01 + c*m11] -> [s*M->m[0] + c*M->m[2], 0, s*M->m[1] + c*M->m[3]]
+    res.m[0] = M->m[0] * c - M->m[2] * s;
+    res.m[1] = 0.0f;
+    res.m[2] = M->m[1] * c - M->m[3] * s;
+
+    res.m[3] = 0.0f;
+    res.m[4] = 1.0f;
+    res.m[5] = 0.0f;
+
+    res.m[6] = M->m[0] * s + M->m[2] * c;
+    res.m[7] = 0.0f;
+    res.m[8] = M->m[1] * s + M->m[3] * c;
     return res;
 }
 

@@ -6,10 +6,10 @@
 
 #include "Matrix.h"
 
-#if defined(_STDC_VERSION_) && _STDC_VERSION_ >= 201112L
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
     #include <stdalign.h>
     #define ALIGN32 alignas(32)
-#else defined(_MSC_VER)
+#elif defined(_MSC_VER)
     #define ALIGN32 __declspec(align(32))
 #else
     #define ALIGN32 __attribute__((aligned(32)))
@@ -57,7 +57,7 @@ static inline FragX3 mat3x2x3_get_frag_x(const Mat3x2x3* m, uint8_t y, uint8_t z
      return frag;
 }
 
-static inline FragX2 mat2x2x2_get_frag_z(const Mat2x2x2* m, uint8_t y, uint8_t z)
+static inline FragX2 mat2x2x2_get_frag_x(const Mat2x2x2* m, uint8_t y, uint8_t z)
 {
      FragX2 frag;
      frag.z = z;
@@ -84,15 +84,16 @@ static inline FragX2 mat2x3x2_get_frag_x(const Mat2x3x2* m, uint8_t y, uint8_t z
 static inline void mat3x3x3_set_frag_x(Mat3x3x3* m, const FragX3* frag)
 {
      uint8_t idx = mat3x3x3_index(0, frag->y, frag->z);
-
-     _mm_storeu_si32(&m->data[idx], _mm_castps_si128(frag->vec));
-     _mm_storeu_si32(&m->data[idx + 1], _mm_castps_si128(_mm_shuffle_ps(frag->vec, frag->vec, _MM_SHUFFLE(1, 1, 1, 1))));
-     _mm_storeu_si32(&m->data[idx + 2], _mm_castps_si128(_mm_shuffle_ps(frag->vec, frag->vec, _MM_SHUFFLE(2, 2, 2, 2,))));
+     float out[4];
+     _mm_storeu_ps(out, frag->vec);
+     m->data[idx]     = out[0];
+     m->data[idx + 1] = out[1];
+     m->data[idx + 2] = out[2];
 }
 
-typedef void (*FragX3SetFunc)(FragX3* frag, void* user_data);
+typedef void (*FragX3_Callback)(FragX3* frag, void* user_data);
 
-static inline void mat3x3x3_process_all_x_simd(Mat3x3x3* m, FragX3_SIMD_Callback callback, void* user_data, uint32_t* out_mask) 
+static inline void mat3x3x3_process_all_x_simd(Mat3x3x3* m, FragX3_Callback callback, void* user_data, uint32_t* out_mask) 
 {
     uint32_t mask = 0;
     
@@ -100,21 +101,20 @@ static inline void mat3x3x3_process_all_x_simd(Mat3x3x3* m, FragX3_SIMD_Callback
     for (uint8_t z = 0; z < 3; z++) {
         for (uint8_t y = 0; y < 3; y++) 
         {
-            
             // 1. Trích xuất mảnh X3 thẳng vào thanh ghi SIMD
-            FragX3_SIMD frag = mat3x3x3_get_frag_x_simd(m, y, z);
+            FragX3 frag = mat3x3x3_get_frag_x(m, y, z);
             
-            // 2. Thực thi hàm tính toán SIMD của bác
+            // 2. Thực thi hàm tính toán SIMD
             if (callback) 
             {
                 callback(&frag, user_data);
             }
             
             // 3. Ghi kết quả từ thanh ghi SIMD ngược lại RAM
-            mat3x3x3_set_frag_x_simd(m, &frag);
+            mat3x3x3_set_frag_x(m, &frag);
             
             // 4. Tích lũy Bitmask
-            mask |= frag.bit_mask;
+            mask |= frag.bitmasks;
         }
     }
     

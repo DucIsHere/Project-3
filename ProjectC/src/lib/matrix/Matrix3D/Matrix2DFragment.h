@@ -3,18 +3,18 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <immintriìnde
+#include <immintrin.h>
+#include <stdalign.h>
 
 #include "Matrix.h"
 
 // Alignment 32-Byte bắt buộc cho AVX/AVX2
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
     #include <stdalign.h>
-    #define ALIGN32 alignas(32)
 #elif defined(_MSC_VER)
-    #define ALIGN32 __declspec(align(32))
+    #define __declspec(align(32))
 #else
-    #define ALIGN32 __attribute__((aligned(32)))
+    #define __attribute__((aligned(32)))
 #endif
 
 // ==========================================================
@@ -23,7 +23,7 @@
 
 // Mảnh 2D 3x3 (Cho Mat3x3x3 hoặc Mat3x2x3)
 // 9 float + 3 float pad = 12 float (48 bytes) -> Vừa tròn 3 thanh ghi SSE __m128 hoặc 1.5 AVX2
-typedef struct ALIGN32 {
+typedef struct {
     float xz[12];      // Mảng phẳng dẹt chứa trọn vẹn mặt phẳng XZ tại tầng Y
     uint8_t y;         // Tọa độ tầng Y (Topology Tag)
     uint32_t bit_mask; // Bitmask đại diện tầng: (1U << y)
@@ -31,7 +31,7 @@ typedef struct ALIGN32 {
 
 // Mảnh 2D 2x2 (Cho Mat2x2x2 hoặc Mat2x3x2)
 // 4 float = 16 bytes -> Vừa tròn 1 thanh ghi SSE __m128
-typedef struct ALIGN32 {
+typedef struct {
     float xz[4];       // Mảng phẳng dẹt chứa trọn vẹn mặt phẳng XZ 2x2
     uint8_t y;         // Tọa độ tầng Y
     uint32_t bit_mask; // Bitmask đại diện tầng: (1U << y)
@@ -142,5 +142,3 @@ static inline void mat3x3x3_process_all_xz_simd(Mat3x3x3* m, FragXZ_3x3_SIMD_Cal
 }
 
 #endif // MATRIX_2D_FRAGMENT_H
-
-#endif

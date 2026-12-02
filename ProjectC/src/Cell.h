@@ -39,6 +39,7 @@ typedef struct Cell {
     float borderMask;
     float mountainChainAlpha;
     float erosion;
+    float erosionModifier;
     float weirdness;
     float temperature;
     float moisture;

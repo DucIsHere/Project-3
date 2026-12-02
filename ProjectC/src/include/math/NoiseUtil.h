@@ -23,35 +23,40 @@ extern const Vec2f GRAD_2D[8];
 extern const Vec2f GRAD_2D_24[32];
 extern float SIN[SIN_COUNT];
 
-static inline float abs(float x)
+static inline float nu_abs(float x)
 {
     return x < 0 ? -x : x;
+}
+
+static inline float nu_clamp(float value, float min_v, float max_v)
+{
+     return value < min_v ? min_v : (value > max_v ? max_v : value);
 }
 
 static inline int64_t seed(int x, int z) {
     return ((int64_t)x & 0xFFFFFFFFL) | ((int64_t)z & 0xFFFFFFFFL) << 32;
 }
 
-static inline float div(int32_t num, int32_t denom)
+static inline float nu_div(int32_t num, int32_t denom)
 {
     return num / (float)denom;
 }
 
-static inline float map(float value, float min, float max, float range)
+static inline float map(float value, float min_v, float max_v, float range)
 {
-    float dif = clamp(value, min, max) - min;
+    float dif = nu_clamp(value, min_v, max_v) - min_v;
     return (dif >= range) ? 1.0F : (dif / range);
 }
 
-static inline float map(float value, float from, float to, float min, float max)
+static inline float nu_map_f(float value, float from, float to, float min_v, float max_v)
 {
-    float alpha = (value - min) / (max - min);
+    float alpha = (value - min_v) / (max_v - min_v);
     return from + alpha * (to - from);
 }
 
-static inline double map(double value, double from, double to, double min, double max)
+static inline double nu_map_d(double value, double from, double to, double min_v, double max_v)
 {
-    double alpha = (value - min) / (max - min);
+    double alpha = (value - min_v) / (max_v - min_v);
     return from + alpha * (to - from);
 }
 
@@ -89,31 +94,20 @@ static inline float nu_pow(float value, int power)
     return result;
 }
 
-static inline float min(float a, float b)
+static inline float nu_min(float a, float b)
 {
     return (a < b) ? a : b;
 }
 
-static inline float max(float a, float b)
+static inline float nu_max(float a, float b)
 {
     return (a > b) ? a : b;
 }
 
-static inline float clamp(float value, float min, float max)
-{
-     return value < min ? min : (value > max ? max : value);
-}
-
-static inline int32_t floorf(float f)
+static inline int32_t nu_floorf(float f)
 {
     int32_t i = (int32_t)f;
     return f < (float)i ? i - 1 : i;
-}
-
-static inline float map(float value, float min, float max, float inv_range)
-{
-     float dif = clamp(value, min, max) - min;
-     return (dif * inv_range >= 1.0f) ? 1.0f : (dif * inv_range);
 }
 
 static inline float lerp(float a, float b, float alpha)
@@ -172,7 +166,7 @@ static inline float uscos(float rad)
     return usin(rad + 1.5708f);
 }
 
-static inline float coord2D(int32_t seed, int32_t x, int32_t y)
+static inline Vec2f coord2D(int32_t seed, int32_t x, int32_t y)
 {
     int32_t hash = seed;
     hash ^= 1619 * x;
@@ -194,7 +188,7 @@ static inline Vec2f coord2D_24(int32_t seed, int32_t x, int32_t y)
 
 }
 
-static inline int32_t round(float f)
+static inline int32_t nu_round(float f)
 {
     return (f >= 0.0F) ? ((int32_t) (f + 0.5F)) : ((int32_t) (f - 0.5F));
 }
