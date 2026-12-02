@@ -4,6 +4,11 @@
 
 #include "Fluvial.h"
 
+static inline int floatToOrderedInt(float f) {
+    int bits = Float.floatToRawIntBits(f);
+    return bits ^ ((bits >> 31) | 0x80000000);
+}
+
 Fluvial* fluvial_new(const Fluvial*) {
     Fluvial* cfg  = (Fluvial*)malloc(sizeof(Fluvial));
     if (!cfg) return NULL;
@@ -133,4 +138,105 @@ void hillslopeDiffusion(Fluvial* cfg, float* h, int32_t size) {
     }
     memcpy(h, out, (size_t)n * sizeof(float));
     free(out);
+}
+
+void fluvial_compute_flow_dir(const float* h, int size, int8_t* dir) {
+    if (!h || !dir || size <= 0) {
+        return;
+    }
+
+    for (int z = 0; z < size; z++) {
+        int row = z * size;
+        for (int x = 0; x < size; x++) {
+            int i = row + x;
+            float hi = h[i];
+            float best_slope = 0.0f;
+            int best_dir = -1;
+
+            for (int d = 0; d < 8; d++) {
+                int nz = z + DZ[d];
+                int nx = x + DX[d];
+                if (nz < 0 || nz >= size || nx < 0 || nx >= size) {
+                    continue;
+                }
+                float s = (hi - h[nz * size + nx]) / DD[d];
+                if (s > best_slope) {
+                    best_slope = s;
+                    best_dir = d;
+                }
+            }
+
+            dir[i] = (int8_t)best_dir;
+        }
+    }
+}
+
+static inline uint32_t float_to_ordered_u32(float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(uint32_t));
+    if ((bits & 0x80000000u) != 0u) {
+        return ~bits;
+    }
+    return bits ^ 0x80000000u;
+}
+
+static int cmp_u64_asc(const void* a, const void* b) {
+    uint64_t va = *(const uint64_t*)a;
+    uint64_t vb = *(const uint64_t*)b;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+    return 0;
+}
+
+void fluvial_build_descending_order(
+    const float* h,
+    int n,
+    uint64_t* buf,
+    int32_t* order
+) {
+    if (!h || !buf || !order || n <= 0) {
+        return;
+    }
+
+    for (int i = 0; i < n; i++) {
+        uint32_t ord = float_to_ordered_u32(h[i]);
+        uint32_t inv_ord = ~ord;
+        buf[i] = ((uint64_t)inv_ord << 32) | (uint32_t)i;
+    }
+
+    qsort(buf, (size_t)n, sizeof(uint64_t), cmp_u64_asc);
+
+    for (int i = 0; i < n; i++) {
+        order[i] = (int32_t)(buf[i] & 0xFFFFFFFFu);
+    }
+}
+
+void fluvial_compute_flow_accumulation(const int8_t* flow_dir, const int32_t* order, int order_len, int size, float* out) {
+    if (!flow_dir || !order || !out || order_len <= 0 || size <= 0) {
+        return;
+    }
+
+    const int n = size * size;
+    for (int idx = 0; idx < n; idx++) {
+        out[idx] = 1.0f;
+    }
+
+    for (int k = 0; k < order_len; k++) {
+        int i = order[k];
+        if (i < 0 || i >= n) continue;
+
+        int8_t d = flow_dir[i];
+        if (d < 0 || d >= 8) continue;
+
+        int z = i / size;
+        int x = i - z * size;
+        int nz = z + DZ[d];
+        int nx = x + DX[d];
+
+        if (nz < 0 || nz >= size || nx < 0 || nx >= size) {
+            continue;
+        }
+
+        out[nz * size + nx] += out[i];
+    }
 }

@@ -12,38 +12,34 @@ find_package(Threads REQUIRED)
 
 # Thêm tất cả các thư mục chứa header (.h) vào đường dẫn include của dự án
 include_directories(
-        include
-        concurrent/pool
-        landform
-        lib/matrix
+        ProjectC/src
+        ProjectC/src/include
+        ProjectC/src/concurrent/pool
+        ProjectC/src/landform
+        ProjectC/src/lib/matrix
 )
 
-# Tự động tìm tất cả các file nguồn (.c) trong thư mục src và các thư mục con
-file(GLOB_RECURSE SOURCES
-        "*.c"
-        "concurrent/**/*.c"
-        "landform/**/*.c"
-        "lib/**/*.c"
-)
-
-# (Tùy chọn) Tìm cả file header (.h) để chúng hiển thị gọn gàng trong các IDE như CLion/VS Code
-file(GLOB_RECURSE HEADERS
-        "*.h"
-        "concurrent/**/*.h"
-        "landform/**/*.h"
-        "lib/**/*.h"
-)
-
-# Tạo file thực thi từ các file nguồn (CMake tự liên kết các file .h tương ứng)
-add_executable(ProjectC ${SOURCES} ${HEADERS}
-        ProjectC/src/Landform.h
-        ProjectC/src/landform/Fluvial.c
-        ProjectC/src/landform/Fluvial.h
+# Tạo thư viện động (Shared Library) để Java FFM có thể load trực tiếp
+add_library(GlacialLT SHARED
+        ProjectC/src/concurrent/pool/ThreadPool.c
+        ProjectC/src/concurrent/pool/ThreadPool.h
+        ProjectC/src/landform/GlacialLT.c
+        ProjectC/src/landform/GlacialLT.h
         ProjectC/src/include/math/NoiseUtil.h
         ProjectC/src/include/math/Interpolation.h
+        ProjectC/src/Cell.c
+        ProjectC/src/Cell.h
         ProjectC/src/TerrainPos.c
-        ProjectC/src/TerrainPos.h
-        ProjectC/src/landform/AlluvialFans.c
-        ProjectC/src/landform/AlluvialFans.h
-        ProjectC/src/Modifier.h
+        ProjectC/src/lib/matrix/Matrix3D/Matrix1DFragment.h
+        ProjectC/src/lib/matrix/MatrixPlus.h
+        ProjectC/src/lib/matrix/MatrixRotateX.h
+        ProjectC/src/lib/matrix/MatrixRotateY.h
+        ProjectC/src/landform/GlacialHV.c
+        ProjectC/src/landform/GlacialHV.h
+        ProjectC/src/lib/matrix/MatrixRotateZ.h
 )
+
+target_link_libraries(GlacialLT PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(GlacialLT PRIVATE synchronization)
+endif()

@@ -9,10 +9,11 @@ import com.pandaismyname1.ultraterraforged.world.worldgen.cell.Cell;
 import com.pandaismyname1.ultraterraforged.world.worldgen.heightmap.Levels;
 import com.pandaismyname1.ultraterraforged.world.worldgen.tile.Size;
 import com.pandaismyname1.ultraterraforged.world.worldgen.tile.Tile;
+import com.pandaismyname1.ultraterraforged.world.worldgen.tile.filter.Filter;
 import com.pandaismyname1.ultraterraforged.world.worldgen.tile.filter.Modifier;
 import com.pandaismyname1.ultraterraforged.data.preset.settings.ErosionSettings;
 
-public class Fluvial {
+public class Fluvial implements Filter {
     private static final StructLayout FLUVIAL = MemoryLayout.structLayout(
             ValueLayout.JAVA_FLOAT.withName("FLUVIAL_K"),
             ValueLayout.JAVA_FLOAT.withName("FLUVIAL_M"),
@@ -58,6 +59,9 @@ public class Fluvial {
     private static final MethodHandle MH_IN_BOUND = inBound();
     private static final MethodHandle MH_TRANSPOT_SEDIMENT = transpot();
     private static final MethodHandle MH_DIFFUSION = diffusion();
+    private static final MethodHandle MH_COMPUTE_FLOW = compute();
+    private static final MethodHandle MH_DESCENDING = descending();
+    private static final MethodHandle MH_FLOW = flow();
 
     public Fluvial(int seed, int size, ErosionSettings.Fluvial settings, Modifier modifier) {
         this.seed = seed;
@@ -108,24 +112,49 @@ public class Fluvial {
         return linker.downcallHandle(symbol, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     }
 
+    private static MethodHandle compute() {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup lookup = SymbolLookup.libraryLookup(System.mapLibraryName("fluvial_compute_flow_dir"), Arena.global());
+        MemorySegment symbol = lookup.find("fluvial_compute_flow_dir").orElseThrow(() -> new UnsatisfiedLinkError("Missing symbol: fluvial_compute_flow_dir"));
+        return linker.downcallHandle(symbol, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    }
+
+    private static MethodHandle descending() {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup lookup = SymbolLookup.libraryLookup(System.mapLibraryName("fluvial_build_descending_order"), Arena.global());
+        MemorySegment symbol = lookup.find("fluvial_build_descending_order").orElseThrow(() -> new UnsatisfiedLinkError("Missing symbol: fluvial_build_descending_order"));
+        return linker.downcallHandle(symbol, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT));
+    }
+
+    private static MethodHandle flow() {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup lookup = SymbolLookup.libraryLookup(System.mapLibraryName("fluvial_compute_flow_accumulation"), Arena.global());
+        MemorySegment symbol = lookup.find("fluvial_compute_flow_accumulation").orElseThrow(() -> new UnsatisfiedLinkError("Missing symbol: fluvial_compute_flow_accumulation"));
+        return linker.downcallHandle(symbol, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT));
+    }
+
     public record SlopeResult(float[] h) {
-        //
     }
 
     public record CarveResult(float[] h, float[] area) {
-        //
     }
 
     public record inBound() {
-        //
     }
 
     public record TranspotResult(float[] h, float[] flux) {
-        //
     }
 
     public record DiffusionResult(float[] h) {
-        //
+    }
+
+    public record ComputeResult(float[] h, byte[] dir) {
+    }
+
+    public record DescendingResult(float[] h, long[] buf, int[] order) {
+    }
+
+    public record FlowResult(byte[] flow_dir, int[] order, float[] out) {
     }
 
     public SlopeResult slopeNative(float[] h, int i, int z, int x, int size) {
@@ -225,6 +254,52 @@ public class Fluvial {
             return new DiffusionResult(hSeg.toArray(ValueLayout.JAVA_FLOAT));
         } catch (Throwable t) {
             throw new RuntimeException("Failed running fluvial_hillslope_diffusion via FFI", t);
+        }
+    }
+
+    public static byte[] computeNative(float[] h, int size, byte[] dir) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment hSeg = arena.allocateFrom(ValueLayout.JAVA_FLOAT, h);
+            MemorySegment dirSeg = arena.allocate(ValueLayout.JAVA_BYTE, dir.length);
+
+            MH_COMPUTE_FLOW.invokeExact(hSeg, size, dirSeg);
+
+            byte[] out = dirSeg.toArray(ValueLayout.JAVA_BYTE);
+            System.arraycopy(out, 0, dir, 0, dir.length);
+            return out;
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed running fluvial_compute_flow_dir via FFI", t);
+        }
+    }
+
+    public static void buildDescendingOrderNative(float[] h, long[] buf, int[] order) {
+        int n = h.length;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment hSeg = arena.allocateFrom(ValueLayout.JAVA_FLOAT, h);
+            MemorySegment bufSeg = arena.allocate(ValueLayout.JAVA_LONG, n);
+            MemorySegment orderSeg = arena.allocate(ValueLayout.JAVA_INT, n);
+
+            MH_DESCENDING.invokeExact(hSeg, n, bufSeg, orderSeg);
+
+            System.arraycopy(bufSeg.toArray(ValueLayout.JAVA_LONG), 0, buf, 0, n);
+            System.arraycopy(orderSeg.toArray(ValueLayout.JAVA_INT), 0, order, 0, n);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed running fluvial_build_descending_order via FFI", t);
+        }
+    }
+
+    public static void computeFlowAccumulationNative(byte[] flowDir, int[] order, int size, float[] out) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment dirSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, flowDir);
+            MemorySegment orderSeg = arena.allocateFrom(ValueLayout.JAVA_INT, order);
+            MemorySegment outSeg = arena.allocate(ValueLayout.JAVA_FLOAT, out.length);
+
+            MH_FLOW.invokeExact(dirSeg, orderSeg, order.length, size, outSeg);
+
+            float[] result = outSeg.toArray(ValueLayout.JAVA_FLOAT);
+            System.arraycopy(result, 0, out, 0, out.length);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed running fluvial_compute_flow_accumulation via FFI", t);
         }
     }
 

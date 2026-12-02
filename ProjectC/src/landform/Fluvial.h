@@ -60,3 +60,6 @@ float local_max_slope(float* h, int i, int z, int x, int size);
 bool inBound(int x, int z, int size);
 void fluvial_transport_sediment(const Fluvial* cfg, float* h, const float* area, const uint8_t* flow_dir, const int32_t* order, int order_len, float* flux, int size, int border);
 void hillslopeDiffusion(Fluvial* cfg, float* h, int32_t size);
+void fluvial_compute_flow_dir(const float* h, int size, int8_t* dir);
+void fluvial_build_descending_order(const float* h, uint64_t* buf, int32_t* order);
+void fluvial_compute_flow_accumulation(const int8_t* flow_dir, const int32_t* order, int order_len, int size, float* out);
