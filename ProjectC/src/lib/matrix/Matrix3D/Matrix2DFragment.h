@@ -37,6 +37,77 @@ typedef struct {
     uint32_t bit_mask; // Bitmask đại diện tầng: (1U << y)
 } FragXZ_2x2_SIMD;
 
+typedef struct {
+    float*   xz;        // Mảng phẳng dẹt kích thước dim_x * dim_z (đã pad & align 32-byte)
+    uint32_t dim_x;
+    uint32_t dim_z;
+    size_t   count;     // dim_x * dim_z
+    size_t   capacity;  // Đã pad bội số của 8 cho AVX2
+    uint32_t y;         // Tọa độ tầng Y
+    uint64_t bit_mask;  // Bitmask đại diện tầng Y (nếu Y < 64)
+} FMat3_FragXZ;
+
+static inline FMat3_FragXZ fmat3_frag_xz_alloc(uint32_t dim_x, uint32_t dim_z) {
+    FMat3_FragXZ frag = {0};
+    frag.dim_x    = dim_x;
+    frag.dim_z    = dim_z;
+    frag.count    = (size_t)dim_x * (size_t)dim_z;
+    frag.capacity = fmat3_pad_to_avx2(frag.count);
+    frag.xz       = fmat3_alloc_aligned32(frag.capacity);
+    if (frag.xz) {
+        memset(frag.xz, 0, frag.capacity * sizeof(float));
+    }
+    return frag;
+}
+
+static inline void fmat3_frag_xz_free(FMat3_FragXZ* frag) {
+    if (!frag) return;
+    fmat3_free_aligned32(frag->xz);
+    memset(frag, 0, sizeof(FMat3_FragXZ));
+}
+
+// Hút mặt phẳng 2D XZ tại tầng Y vào bộ đệm frag đã cấp phát sẵn
+static inline void fmat3_get_frag_xz(const FloatMatrix3* m, uint32_t y, FMat3_FragXZ* out_frag) {
+    out_frag->y        = y;
+    out_frag->bit_mask = (y < 64) ? (1ULL << y) : 0ULL;
+
+    size_t row_bytes = (size_t)m->dim_x * sizeof(float);
+    for (uint32_t z = 0; z < m->dim_z; z++) {
+        const float* src = &m->data[fmat3_index(m, 0, y, z)];
+        memcpy(&out_frag->xz[(size_t)z * m->dim_x], src, row_bytes);
+    }
+}
+
+// Đổ ngược mặt phẳng 2D XZ đã xử lý trở lại ma trận 3D
+static inline void fmat3_set_frag_xz(FloatMatrix3* m, const FMat3_FragXZ* frag) {
+    size_t row_bytes = (size_t)m->dim_x * sizeof(float);
+    for (uint32_t z = 0; z < m->dim_z; z++) {
+        float* dst = &m->data[fmat3_index(m, 0, frag->y, z)];
+        memcpy(dst, &frag->xz[(size_t)z * m->dim_x], row_bytes);
+    }
+}
+
+// Auto-iterator duyệt qua toàn bộ các tầng Y
+typedef void (*FMat3_FragXZ_Callback)(FMat3_FragXZ* frag, void* user_data);
+
+static inline void fmat3_process_all_xz_simd(FloatMatrix3* m, FMat3_FragXZ_Callback callback, void* user_data, uint64_t* out_mask) {
+    uint64_t mask = 0;
+    FMat3_FragXZ scratch = fmat3_frag_xz_alloc(m->dim_x, m->dim_z);
+    if (!scratch.xz) return;
+
+    for (uint32_t y = 0; y < m->dim_y; y++) {
+        fmat3_get_frag_xz(m, y, &scratch);
+        if (callback) {
+            callback(&scratch, user_data);
+        }
+        fmat3_set_frag_xz(m, &scratch);
+        mask |= scratch.bit_mask;
+    }
+
+    fmat3_frag_xz_free(&scratch);
+    if (out_mask) *out_mask = mask;
+}
+
 
 // ==========================================================
 // 2. HELPER: BITMASK TẦNG Y

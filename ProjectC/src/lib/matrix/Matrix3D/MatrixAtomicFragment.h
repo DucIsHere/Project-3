@@ -29,6 +29,83 @@ typedef struct FragAtomic
      uint32_t batch_mask;
 };
 
+typedef struct {
+    float    val;
+    uint32_t x, y, z;
+    size_t   linear_index;
+} FMat3_FragAtomic1;
+
+typedef struct {
+    __m256   vec;
+    uint32_t indices[8];
+} FMat3_FragAtomic8;
+
+static inline FMat3_FragAtomic1 fmat3_get_frag_atomic(const FloatMatrix3* m, uint32_t x, uint32_t y, uint32_t z) {
+    FMat3_FragAtomic1 cell;
+    cell.x            = x;
+    cell.y            = y;
+    cell.z            = z;
+    cell.linear_index = fmat3_index(m, x, y, z);
+    cell.val          = m->data[cell.linear_index];
+    return cell;
+}
+
+static inline void fmat3_set_frag_atomic(FloatMatrix3* m, FMat3_FragAtomic1 cell) {
+    m->data[cell.linear_index] = cell.val;
+}
+
+// Gather 8 tọa độ (x, y, z) bất kỳ vào 1 thanh ghi __m256
+static inline FMat3_FragAtomic8 fmat3_get_frag_atomic_vec(const FloatMatrix3* m, const uint32_t coord_xyz[8][3]) {
+    FMat3_FragAtomic8 batch;
+    ALIGN32 int32_t byte_offsets[8];
+
+    for (int i = 0; i < 8; i++) {
+        uint32_t idx     = (uint32_t)fmat3_index(m, coord_xyz[i][0], coord_xyz[i][1], coord_xyz[i][2]);
+        batch.indices[i] = idx;
+        byte_offsets[i]  = (int32_t)(idx * sizeof(float));
+    }
+
+    __m256i v_offsets = _mm256_load_si256((const __m256i*)byte_offsets);
+    batch.vec         = _mm256_i32gather_ps(m->data, v_offsets, 1);
+    return batch;
+}
+
+// Scatter 8 kết quả từ thanh ghi __m256 trở lại ma trận
+static inline void fmat3_set_frag_atomic_vec(FloatMatrix3* m, const FMat3_FragAtomic8* batch) {
+    ALIGN32 float res[8];
+    _mm256_store_ps(res, batch->vec);
+    for (int i = 0; i < 8; i++) {
+        m->data[batch->indices[i]] = res[i];
+    }
+}
+
+// Auto-iterator vắt sạch toàn bộ phần tử theo từng đợt 8 cell bằng AVX2
+typedef __m256 (*FMat3_Atomic_AVX2_Op)(__m256 vec, void* user_data);
+
+static inline void fmat3_process_all_atomic_avx2(FloatMatrix3* m, FMat3_Atomic_AVX2_Op op, void* user_data) {
+    if (!m || !m->data || !op) return;
+
+    size_t i = 0;
+    for (; i + 8 <= m->element_count; i += 8) {
+        __m256 v = _mm256_load_ps(&m->data[i]);
+        v = op(v, user_data);
+        _mm256_store_ps(&m->data[i], v);
+    }
+
+    // Xử lý phần tử lẻ cuối cùng (nếu element_count không chia hết cho 8)
+    if (i < m->element_count) {
+        __m256 v = _mm256_load_ps(&m->data[i]);
+        v = op(v, user_data);
+
+        ALIGN32 float tail[8];
+        _mm256_store_ps(tail, v);
+        size_t rem = m->element_count - i;
+        for (size_t k = 0; k < rem; k++) {
+            m->data[i + k] = tail[k];
+        }
+    }
+}
+
 static inline uint8_t atomic_calc_bit_index(uint8_t x, uint8_t y, uint8_t z)
 {
      return x + (y * 3) + (z * 9);

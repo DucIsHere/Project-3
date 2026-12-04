@@ -29,6 +29,69 @@ typedef struct
      uint8_t bitmasks;
 } FragX2;
 
+typedef struct {
+    float*   ptr;      // Con trỏ trực tiếp tới phần tử (x=0, y, z) trong RAM
+    uint32_t length;   // Độ dài sợi (= dim_x)
+    uint32_t y;        // Tọa độ Y
+    uint32_t z;        // Tọa độ Z
+    uint64_t bitmask;  // Bitmask định danh sợi (nếu tổng số sợi <= 64)
+} FMat3_FragX;
+
+static inline uint64_t fmat3_frag_x_bitmask(uint32_t y, uint32_t z, uint32_t dim_y) {
+    uint32_t fiber_idx = (z * dim_y) + y;
+    return (fiber_idx < 64) ? (1ULL << fiber_idx) : 0ULL;
+}
+
+static inline FMat3_FragX fmat3_get_frag_x(FloatMatrix3* m, uint32_t y, uint32_t z) {
+    FMat3_FragX frag;
+    frag.ptr     = &m->data[fmat3_index(m, 0, y, z)];
+    frag.length  = m->dim_x;
+    frag.y       = y;
+    frag.z       = z;
+    frag.bitmask = fmat3_frag_x_bitmask(y, z, m->dim_y);
+    return frag;
+}
+
+// Xử lý SIMD AVX2 trên 1 sợi X-Fiber bất kỳ độ dài
+typedef __m256 (*FMat3_FragX_AVX2_Op)(__m256 vec, void* user_data);
+
+static inline void fmat3_frag_x_apply_avx2(FMat3_FragX* frag, FMat3_FragX_AVX2_Op op, void* user_data) {
+    uint32_t x = 0;
+    for (; x + 8 <= frag->length; x += 8) {
+        __m256 v = _mm256_loadu_ps(&frag->ptr[x]);
+        v = op(v, user_data);
+        _mm256_storeu_ps(&frag->ptr[x], v);
+    }
+    if (x < frag->length) {
+        ALIGN32 float buf[8] = {0};
+        uint32_t rem = frag->length - x;
+        memcpy(buf, &frag->ptr[x], rem * sizeof(float));
+
+        __m256 v = _mm256_load_ps(buf);
+        v = op(v, user_data);
+        _mm256_store_ps(buf, v);
+
+        memcpy(&frag->ptr[x], buf, rem * sizeof(float));
+    }
+}
+
+// Auto-iterator quét toàn bộ không gian YZ
+typedef void (*FMat3_FragX_Callback)(FMat3_FragX* frag, void* user_data);
+
+static inline void fmat3_process_all_x_simd(FloatMatrix3* m, FMat3_FragX_Callback callback, void* user_data, uint64_t* out_mask) {
+    uint64_t mask = 0;
+    for (uint32_t z = 0; z < m->dim_z; z++) {
+        for (uint32_t y = 0; y < m->dim_y; y++) {
+            FMat3_FragX frag = fmat3_get_frag_x(m, y, z);
+            if (callback) {
+                callback(&frag, user_data);
+            }
+            mask |= frag.bitmask;
+        }
+    }
+    if (out_mask) *out_mask = mask;
+}
+
 static inline uint32_t frag_calc_bitmask(uint8_t y, uint8_t z, uint8_t max_y) 
 {
     uint8_t fiber_index = (z * max_y) + y;
