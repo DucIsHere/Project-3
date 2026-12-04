@@ -16,9 +16,21 @@
 #include "../lib/matrix/Matrix.h"
 #include "../lib/matrix/MatrixFastMath.h"
 #include "../lib/matrix/MatrixRotateY.h"
+#include "../lib/matrix/MatrixRotateX.h"
+#include "../matrix/MatrixRotateZ.h"
 #include "../lib/matrix/MatrixTransform.h"
+#include "../lib/matrix/Matrix3D/Matrix.h"
+#include "../lib/matrix/Matrix3D/Matrix1DFragment.h"
+#include "../lib/matrix/Matrix3D/Matrix2DFragment.h"
+#include "../lib/matrix/Matrix3D/MatrixAtomicFragment.h"
 #include "../include/math/Interpolation.h"
 #include "../include/math/NoiseUtil.h"
+
+#if defined(_WIN32) || defined(_WIN64)
+#define GLACIAL __declspec(dllexport)
+#else
+#define GLACIAL __attribute__((visibility("default")))
+#endif
 
 // =========================================================================
 // HẰNG SỐ VẬT LÝ & THIẾT LẬP CỐ ĐỊNH (FIXED SETTINGS - DO C QUẢN LÝ)
@@ -465,3 +477,236 @@ bool hv_ffi_abrasion_submit_async(HvAbrasionCtx* ctx);
 bool hv_ffi_abrasion_poll_done(const HvAbrasionCtx* ctx);
 void hv_ffi_abrasion_wait_done(HvAbrasionCtx* ctx);
 void hv_ffi_abrasion_destroy(HvAbrasionCtx* ctx);
+
+#define HV_QUARRY_NUM_LAYERS        3           // L0: Bedrock, L1: Cavity/water film, L2: Ice bottom
+#define HV_QUARRY_LAYER_BEDROCK     0
+#define HV_QUARRY_LAYER_CAVITY      1
+#define HV_QUARRY_LAYER_ICE_BOTTOM  2
+
+#define HV_QUARRY_DEFAULT_RHO_ICE   910.0f      // kg/m^3
+#define HV_QUARRY_DEFAULT_RHO_WATER 1000.0f     // kg/m^3
+#define HV_QUARRY_DEFAULT_GRAVITY   9.81f       // m/s^2
+#define HV_QUARRY_DEFAULT_GAMMA     0.75f       // Iverson (2012): gamma ~ 0.5 - 1.0
+#define HV_QUARRY_DEFAULT_PEFF_MIN  1.0e3f      // Pa (ngưỡng P_eff tối thiểu tránh chia 0)
+#define HV_QUARRY_DEFAULT_HCAV_MIN  1.0e-5f     // m (ngưỡng h_cav tối thiểu tránh chia 0)
+#define HV_QUARRY_DEFAULT_OMEGA_SOR 1.55f       // Hệ số relaxation SOR
+#define HV_QUARRY_DEFAULT_TOL       1.0e-5f     // Ngưỡng hội tụ solver tuyến tính
+
+typedef enum HvQuarrySolverKind {
+    QUARRY_SOLVER_SOR_BLOCK_TRIDIAG = 0, // SOR block-tridiagonal 3 lớp (mặc định an toàn)
+    QUARRY_SOLVER_CG_BLOCK_JACOBI   = 1, // CG với preconditioner block-Jacobi 3x3
+    QUARRY_SOLVER_BICGSTAB          = 2, // BiCGSTAB với preconditioner block-Jacobi 3x3
+    QUARRY_SOLVER_NONE              = 3  // Không dùng solver tuyến tính (nhánh cục bộ / 2D)
+} HvQuarrySolverKind;
+
+typedef struct HvQuarrySolverFlags {
+    bool use_sor_block_tridiag;
+    bool use_cg_block_jacobi;
+    bool use_bicgstab;
+    bool use_none;
+} HvQuarrySolverFlags;
+
+typedef enum HvQuarryMatrixMode {
+    QUARRY_MATRIX_2D_ONLY     = 0,       // Matrix2D thông thường (xấp xỉ 2D)
+    QUARRY_MATRIX_3D_MIXED_2D = 1        // Matrix3D (3 lớp L0,L1,L2) pha Matrix2D (đầu ra E_q)
+} HvQuarryMatrixMode;
+
+typedef struct HvQuarryMatrixFlags {
+    bool use_matrix_2d;
+    bool use_matrix_3d_mixed_2d;
+    uint8_t _pad0[2];
+} HvQuarryMatrixFlags;
+
+typedef enum HvQuarryLayerId {
+    QUARRY_LAYER_PW_3D    = 0,
+    QUARRY_LAYER_KH_3D    = 1,
+    QUARRY_LAYER_MELT_3D  = 2,
+    QUARRY_LAYER_DRAIN_3D = 3
+} HvQuarryLayerId;
+
+typedef struct HvQuarryParams {
+    int32_t width;              // N_x
+    int32_t height;             // N_y
+    int32_t picard_iters;       // Số vòng lặp Picard ngoài
+    int32_t linear_iters;       // Số vòng lặp tối đa của SOR / CG / BiCGSTAB
+
+    float dx;                   // Bước lưới X (m)
+    float dy;                   // Bước lưới Y (m)
+    float dz;                   // Khoảng cách giữa các lớp Z (m)
+    float dt;                   // Bước thời gian \Delta t (s)
+
+    float k_q;                  // Hệ số xói mòn quarrying K_q
+    float gamma;                // Số mũ Iverson \gamma \in [0.5, 1.0]
+    float rho_ice;              // \rho_ice (kg/m^3)
+    float rho_water;            // \rho_w (kg/m^3)
+    float gravity;              // g (m/s^2)
+
+    float alpha_roughness;      // Hệ số nhám \alpha cho xấp xỉ 2D
+    float h_cav_default;        // Chiều cao cavity mặc định h_cav (m) nếu h_cav_arr == NULL
+    float k_h_default;          // Độ dẫn thủy lực K_h mặc định nếu không gán lớp 3D
+    float p_eff_floor;          // Sàn P_eff tối thiểu tránh chia 0 (Pa)
+    float h_cav_min;            // Ngưỡng h_cav tối thiểu (m)
+
+    float omega_sor;            // Hệ số relaxation SOR \in (0, 2)
+    float tol;                  // Sai số hội tụ tương đối / tuyệt đối
+
+    bool accumulate_dt;         // true: xuất \Delta E_q = \dot{E}_q * dt; false: xuất \dot{E}_q
+    uint8_t _pad0[3];
+
+    HvQuarrySolverFlags solver_flags;
+    HvQuarrySolverKind  active_solver;
+    HvQuarryMatrixFlags matrix_flags;
+    HvQuarryMatrixMode  active_matrix_mode;
+} HvQuarryParams;
+
+typedef struct HvQuarryBuffers {
+    // Đầu vào 2D (FloatMatrix / mảng phẳng width * height)
+    const float* u_s_arr;       // Vận tốc trượt đáy U_s (m/s) - bắt buộc (hoặc xem như 0 nếu NULL)
+    const float* h_ice_arr;     // Độ dày băng H (m) dùng tính p_ice = \rho_ice * g * H nếu p_ice_arr == NULL
+    const float* p_ice_arr;     // Áp suất băng p_ice (Pa) (tùy chọn, ưu tiên hơn h_ice_arr)
+    const float* p_water_arr;   // Áp lực nước đáy 2D p_w (Pa) (tùy chọn; ở chế độ 3D nếu NULL thì lấy lớp L1)
+    const float* h_cav_arr;     // Chiều cao cavity h_cav (m) cho xấp xỉ 2D (tùy chọn -> dùng h_cav_default)
+    const float* dpw_in_arr;    // \Delta p_w cung cấp ngoài (tùy chọn; nếu NULL thì tự tính theo chế độ 2D/3D)
+    const float* mask_arr;      // Mask băng/hoạt động [0..1] (tùy chọn)
+
+    // Đầu ra 2D (Mat2D)
+    float* dpw_out;             // \Delta p_w đã tính (tùy chọn, có thể NULL)
+    float* p_eff_out;           // P_eff = p_ice - p_w (tùy chọn, có thể NULL)
+    float* g_factor_out;        // g_i^(k) = K_q * U_{s,i} * (\Delta p_{w,i} / P_{eff,i})^\gamma (tùy chọn)
+    float* e_q_out;             // Đầu ra chính Mat2D: \dot{E}_q hoặc \Delta E_q (bắt buộc)
+} HvQuarryBuffers;
+
+// Stencil 7-điểm cho hệ 3D (3 lớp): I - dt * L_3D(K_h)
+typedef struct HvQuarryStencil7 {
+    int32_t count;              // 3 * width * height
+    double* c;                  // Đường chéo chính
+    double* w;                  // x - 1
+    double* e;                  // x + 1
+    double* s;                  // y - 1
+    double* n;                  // y + 1
+    double* d;                  // z - 1 (lớp dưới)
+    double* u;                  // z + 1 (lớp trên)
+} HvQuarryStencil7;
+
+typedef struct HvQuarryCtx {
+    HvQuarryParams p;
+    Thrd* pool;
+    pc_counter_t job_counter;
+    _Atomic(int32_t) last_status;   // 0 = idle/init, 1 = running, 2 = done, < 0 = error
+
+    HvQuarryBuffers bufs;
+
+    // Phần Matrix3D (3 lớp: L0=Bedrock, L1=Cavity/WaterFilm, L2=IceBottom)
+    FloatMatrix3 pw_3d;             // p_w(x, y, z), dim_z = 3
+    FloatMatrix3 pw_prev_3d;        // p_w^(k)(x, y, z)
+    FloatMatrix3 kh_3d;             // K_h(x, y, z)
+    FloatMatrix3 melt_3d;           // \dot{m}_melt(x, y, z)
+    FloatMatrix3 drain_3d;          // \dot{d}_drain(x, y, z)
+
+    // Phần Matrix2D (đầu ra / làm việc mặt phẳng 2D)
+    FloatMatrix mat_dpw;
+    FloatMatrix mat_peff;
+    FloatMatrix mat_g_factor;
+    FloatMatrix mat_eq;
+
+    // Bộ đệm double cho bộ giải hệ tuyến tính 3D (3 * N_x * N_y)
+    HvQuarryStencil7 A_mat;
+    double* x_sol;
+    double* rhs;
+    double* r;
+    double* r0;
+    double* z_prec;
+    double* p_vec;
+    double* q_vec;
+    double* v_vec;
+    double* s_vec;
+    double* t_vec;
+} HvQuarryCtx;
+
+GLACIAL HvQuarrySolverKind hv_quarry_normalize_solver_flags(HvQuarrySolverFlags* flags);
+GLACIAL HvQuarrySolverKind hv_quarry_set_solver(HvQuarrySolverFlags* flags, HvQuarrySolverKind kind);
+
+GLACIAL HvQuarryMatrixMode hv_quarry_normalize_matrix_flags(HvQuarryMatrixFlags* flags);
+GLACIAL HvQuarryMatrixMode hv_quarry_set_matrix_mode(HvQuarryMatrixFlags* flags, HvQuarryMatrixMode mode);
+
+GLACIAL void hv_quarry_default_params(HvQuarryParams* params, int32_t width, int32_t height);
+
+GLACIAL HvQuarryCtx* hv_ffi_quarry_create(
+    Thrd* pool,
+    int32_t width,
+    int32_t height,
+    int32_t picard_iters,
+    int32_t linear_iters,
+    float dx,
+    float dy,
+    float dz,
+    float dt,
+    float k_q,
+    float gamma,
+    float rho_ice,
+    float rho_water,
+    float gravity,
+    float alpha_roughness,
+    float h_cav_default,
+    float k_h_default,
+    float p_eff_floor,
+    float omega_sor,
+    float tol,
+    bool accumulate_dt,
+    bool use_matrix_2d,
+    bool use_matrix_3d_mixed_2d,
+    bool use_sor_block_tridiag,
+    bool use_cg_block_jacobi,
+    bool use_bicgstab,
+    bool use_none
+);
+
+GLACIAL void hv_ffi_quarry_set_solver_flags(
+    HvQuarryCtx* ctx,
+    bool use_sor_block_tridiag,
+    bool use_cg_block_jacobi,
+    bool use_bicgstab,
+    bool use_none
+);
+
+GLACIAL void hv_ffi_quarry_set_matrix_mode(
+    HvQuarryCtx* ctx,
+    bool use_matrix_2d,
+    bool use_matrix_3d_mixed_2d
+);
+
+GLACIAL void hv_ffi_quarry_bind_buffers(
+    HvQuarryCtx* ctx,
+    const float* u_s_arr,
+    const float* h_ice_arr,
+    const float* p_ice_arr,
+    const float* p_water_arr,
+    const float* h_cav_arr,
+    const float* dpw_in_arr,
+    const float* mask_arr,
+    float* dpw_out,
+    float* p_eff_out,
+    float* g_factor_out,
+    float* e_q_out
+);
+
+GLACIAL int32_t hv_ffi_quarry_set_layer_data(
+    HvQuarryCtx* ctx,
+    int32_t field_id,
+    int32_t layer_z,
+    const float* layer_data_2d
+);
+
+GLACIAL int32_t hv_ffi_quarry_get_layer_data(
+    const HvQuarryCtx* ctx,
+    int32_t field_id,
+    int32_t layer_z,
+    float* out_layer_data_2d
+);
+
+GLACIAL int32_t hv_quarry_run_sync(HvQuarryCtx* ctx);
+GLACIAL int32_t hv_ffi_quarry_run_sync(HvQuarryCtx* ctx);
+GLACIAL bool hv_ffi_quarry_submit_async(HvQuarryCtx* ctx);
+GLACIAL bool hv_ffi_quarry_poll_done(const HvQuarryCtx* ctx);
+GLACIAL void hv_ffi_quarry_wait_done(HvQuarryCtx* ctx);
+GLACIAL void hv_ffi_quarry_destroy(HvQuarryCtx* ctx);

@@ -2334,3 +2334,997 @@ void hv_ffi_abrasion_destroy(HvAbrasionCtx* ctx) {
     hv_ffi_abrasion_wait_done(ctx);
     hv_abr_aligned_free(ctx);
 }
+
+static void* hv_quarry_aligned_alloc(size_t alignment, size_t size) {
+    if (size == 0) return NULL;
+    size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
+#if defined(_WIN32) || defined(_WIN64)
+    return _aligned_malloc(aligned_size, alignment);
+#else
+    return aligned_alloc(alignment, aligned_size);
+#endif
+}
+
+static void hv_quarry_aligned_free(void* ptr) {
+    if (!ptr) return;
+#if defined(_WIN32) || defined(_WIN64)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
+static inline float hv_quarry_clamp_f(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline float hv_quarry_pow_gamma(float ratio, float gamma) {
+    if (ratio <= 0.0f) return 0.0f;
+    if (gamma == 1.0f) return ratio;
+    if (gamma == 0.5f) return fm_sqrt(ratio);
+    return powf(ratio, gamma);
+}
+
+static inline double hv_quarry_harmonic_kh(float a, float b) {
+    if (a <= 0.0f || b <= 0.0f) return 0.0;
+    double da = (double)a;
+    double db = (double)b;
+    return (2.0 * da * db) / (da + db);
+}
+
+// Giải hệ tam đường chéo 3x3 cho 1 cột (z = 0, 1, 2) bằng thuật toán Thomas
+static inline void hv_quarry_thomas3(
+    double c0, double u0,
+    double d1, double c1, double u1,
+    double d2, double c2,
+    double b0, double b1, double b2,
+    double* out0, double* out1, double* out2
+) {
+    double w1 = (fabs(c0) > 1e-18) ? (d1 / c0) : 0.0;
+    double c1p = c1 - w1 * u0;
+    double b1p = b1 - w1 * b0;
+
+    double w2 = (fabs(c1p) > 1e-18) ? (d2 / c1p) : 0.0;
+    double c2p = c2 - w2 * u1;
+    double b2p = b2 - w2 * b1p;
+
+    double x2 = (fabs(c2p) > 1e-18) ? (b2p / c2p) : 0.0;
+    double x1 = (fabs(c1p) > 1e-18) ? ((b1p - u1 * x2) / c1p) : 0.0;
+    double x0 = (fabs(c0)  > 1e-18) ? ((b0  - u0 * x1) / c0)  : 0.0;
+
+    *out0 = x0;
+    *out1 = x1;
+    *out2 = x2;
+}
+
+// =========================================================================
+// CHUẨN HÓA CỜ BỘ GIẢI & CHẾ ĐỘ MA TRẬN ĐỘC QUYỀN
+// =========================================================================
+HvQuarrySolverKind hv_quarry_normalize_solver_flags(HvQuarrySolverFlags* flags) {
+    if (!flags) return QUARRY_SOLVER_SOR_BLOCK_TRIDIAG;
+
+    int count = (flags->use_sor_block_tridiag ? 1 : 0)
+              + (flags->use_cg_block_jacobi ? 1 : 0)
+              + (flags->use_bicgstab ? 1 : 0)
+              + (flags->use_none ? 1 : 0);
+
+    if (count != 1) {
+        flags->use_sor_block_tridiag = true;
+        flags->use_cg_block_jacobi = false;
+        flags->use_bicgstab = false;
+        flags->use_none = false;
+        return QUARRY_SOLVER_SOR_BLOCK_TRIDIAG;
+    }
+
+    if (flags->use_sor_block_tridiag) return QUARRY_SOLVER_SOR_BLOCK_TRIDIAG;
+    if (flags->use_cg_block_jacobi)   return QUARRY_SOLVER_CG_BLOCK_JACOBI;
+    if (flags->use_bicgstab)          return QUARRY_SOLVER_BICGSTAB;
+    return QUARRY_SOLVER_NONE;
+}
+
+HvQuarrySolverKind hv_quarry_set_solver(HvQuarrySolverFlags* flags, HvQuarrySolverKind kind) {
+    if (!flags) return QUARRY_SOLVER_SOR_BLOCK_TRIDIAG;
+    flags->use_sor_block_tridiag = (kind == QUARRY_SOLVER_SOR_BLOCK_TRIDIAG);
+    flags->use_cg_block_jacobi   = (kind == QUARRY_SOLVER_CG_BLOCK_JACOBI);
+    flags->use_bicgstab          = (kind == QUARRY_SOLVER_BICGSTAB);
+    flags->use_none              = (kind == QUARRY_SOLVER_NONE);
+    return hv_quarry_normalize_solver_flags(flags);
+}
+
+HvQuarryMatrixMode hv_quarry_normalize_matrix_flags(HvQuarryMatrixFlags* flags) {
+    if (!flags) return QUARRY_MATRIX_3D_MIXED_2D;
+
+    int count = (flags->use_matrix_2d ? 1 : 0)
+              + (flags->use_matrix_3d_mixed_2d ? 1 : 0);
+
+    if (count != 1) {
+        flags->use_matrix_2d = false;
+        flags->use_matrix_3d_mixed_2d = true;
+        return QUARRY_MATRIX_3D_MIXED_2D;
+    }
+
+    return flags->use_matrix_2d ? QUARRY_MATRIX_2D_ONLY : QUARRY_MATRIX_3D_MIXED_2D;
+}
+
+HvQuarryMatrixMode hv_quarry_set_matrix_mode(HvQuarryMatrixFlags* flags, HvQuarryMatrixMode mode) {
+    if (!flags) return QUARRY_MATRIX_3D_MIXED_2D;
+    flags->use_matrix_2d = (mode == QUARRY_MATRIX_2D_ONLY);
+    flags->use_matrix_3d_mixed_2d = (mode == QUARRY_MATRIX_3D_MIXED_2D);
+    return hv_quarry_normalize_matrix_flags(flags);
+}
+
+void hv_quarry_default_params(HvQuarryParams* params, int32_t width, int32_t height) {
+    if (!params) return;
+    memset(params, 0, sizeof(HvQuarryParams));
+    params->width = width;
+    params->height = height;
+    params->picard_iters = 2;
+    params->linear_iters = 48;
+
+    params->dx = 1.0f;
+    params->dy = 1.0f;
+    params->dz = 1.0f;
+    params->dt = 0.05f;
+
+    params->k_q = 1.0e-4f;
+    params->gamma = HV_QUARRY_DEFAULT_GAMMA;
+    params->rho_ice = HV_QUARRY_DEFAULT_RHO_ICE;
+    params->rho_water = HV_QUARRY_DEFAULT_RHO_WATER;
+    params->gravity = HV_QUARRY_DEFAULT_GRAVITY;
+
+    params->alpha_roughness = 0.2f;
+    params->h_cav_default = 0.05f;
+    params->k_h_default = 1.0e-3f;
+    params->p_eff_floor = HV_QUARRY_DEFAULT_PEFF_MIN;
+    params->h_cav_min = HV_QUARRY_DEFAULT_HCAV_MIN;
+
+    params->omega_sor = HV_QUARRY_DEFAULT_OMEGA_SOR;
+    params->tol = HV_QUARRY_DEFAULT_TOL;
+    params->accumulate_dt = false;
+
+    params->active_solver = hv_quarry_set_solver(&params->solver_flags, QUARRY_SOLVER_SOR_BLOCK_TRIDIAG);
+    params->active_matrix_mode = hv_quarry_set_matrix_mode(&params->matrix_flags, QUARRY_MATRIX_3D_MIXED_2D);
+}
+
+// =========================================================================
+// CẤP PHÁT & GIẢI PHÓNG BỘ ĐỆM NỘI BỘ
+// =========================================================================
+static bool hv_quarry_alloc_stencil7(HvQuarryStencil7* st, int32_t count3d) {
+    size_t bytes = (size_t)count3d * sizeof(double);
+    st->count = count3d;
+    st->c = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->w = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->e = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->s = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->n = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->d = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    st->u = (double*)hv_quarry_aligned_alloc(CL, bytes);
+    if (!st->c || !st->w || !st->e || !st->s || !st->n || !st->d || !st->u) {
+        return false;
+    }
+    memset(st->c, 0, bytes);
+    memset(st->w, 0, bytes);
+    memset(st->e, 0, bytes);
+    memset(st->s, 0, bytes);
+    memset(st->n, 0, bytes);
+    memset(st->d, 0, bytes);
+    memset(st->u, 0, bytes);
+    return true;
+}
+
+static void hv_quarry_free_stencil7(HvQuarryStencil7* st) {
+    if (!st) return;
+    hv_quarry_aligned_free(st->c);
+    hv_quarry_aligned_free(st->w);
+    hv_quarry_aligned_free(st->e);
+    hv_quarry_aligned_free(st->s);
+    hv_quarry_aligned_free(st->n);
+    hv_quarry_aligned_free(st->d);
+    hv_quarry_aligned_free(st->u);
+    memset(st, 0, sizeof(HvQuarryStencil7));
+}
+
+static bool hv_quarry_ensure_krylov_buffers(HvQuarryCtx* ctx) {
+    if (!ctx) return false;
+    const size_t d3_bytes = (size_t)ctx->A_mat.count * sizeof(double);
+
+    if (!ctx->r)      ctx->r      = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    if (!ctx->z_prec) ctx->z_prec = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    if (!ctx->p_vec)  ctx->p_vec  = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    if (!ctx->q_vec)  ctx->q_vec  = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    if (!ctx->r || !ctx->z_prec || !ctx->p_vec || !ctx->q_vec) return false;
+
+    if (ctx->p.active_solver == QUARRY_SOLVER_BICGSTAB) {
+        if (!ctx->r0)    ctx->r0    = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+        if (!ctx->v_vec) ctx->v_vec = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+        if (!ctx->s_vec) ctx->s_vec = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+        if (!ctx->t_vec) ctx->t_vec = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+        if (!ctx->r0 || !ctx->v_vec || !ctx->s_vec || !ctx->t_vec) return false;
+    }
+    return true;
+}
+
+static void hv_quarry_free_buffers(HvQuarryCtx* ctx) {
+    if (!ctx) return;
+
+    fmat3_destroy(&ctx->pw_3d);
+    fmat3_destroy(&ctx->pw_prev_3d);
+    fmat3_destroy(&ctx->kh_3d);
+    fmat3_destroy(&ctx->melt_3d);
+    fmat3_destroy(&ctx->drain_3d);
+
+    hv_quarry_aligned_free(ctx->mat_dpw.data);
+    hv_quarry_aligned_free(ctx->mat_peff.data);
+    hv_quarry_aligned_free(ctx->mat_g_factor.data);
+    hv_quarry_aligned_free(ctx->mat_eq.data);
+
+    hv_quarry_free_stencil7(&ctx->A_mat);
+    hv_quarry_aligned_free(ctx->x_sol);
+    hv_quarry_aligned_free(ctx->rhs);
+    hv_quarry_aligned_free(ctx->r);
+    hv_quarry_aligned_free(ctx->r0);
+    hv_quarry_aligned_free(ctx->z_prec);
+    hv_quarry_aligned_free(ctx->p_vec);
+    hv_quarry_aligned_free(ctx->q_vec);
+    hv_quarry_aligned_free(ctx->v_vec);
+    hv_quarry_aligned_free(ctx->s_vec);
+    hv_quarry_aligned_free(ctx->t_vec);
+}
+
+static void hv_quarry_fill_3d(FloatMatrix3* m, float value) {
+    if (!m || !m->data) return;
+    for (size_t i = 0; i < m->element_count; ++i) {
+        m->data[i] = value;
+    }
+}
+
+HvQuarryCtx* hv_ffi_quarry_create(
+    Thrd* pool,
+    int32_t width,
+    int32_t height,
+    int32_t picard_iters,
+    int32_t linear_iters,
+    float dx,
+    float dy,
+    float dz,
+    float dt,
+    float k_q,
+    float gamma,
+    float rho_ice,
+    float rho_water,
+    float gravity,
+    float alpha_roughness,
+    float h_cav_default,
+    float k_h_default,
+    float p_eff_floor,
+    float omega_sor,
+    float tol,
+    bool accumulate_dt,
+    bool use_matrix_2d,
+    bool use_matrix_3d_mixed_2d,
+    bool use_sor_block_tridiag,
+    bool use_cg_block_jacobi,
+    bool use_bicgstab,
+    bool use_none
+) {
+    if (width <= 0 || height <= 0) return NULL;
+
+    HvQuarryCtx* ctx = (HvQuarryCtx*)hv_quarry_aligned_alloc(CL, sizeof(HvQuarryCtx));
+    if (!ctx) return NULL;
+    memset(ctx, 0, sizeof(HvQuarryCtx));
+
+    hv_quarry_default_params(&ctx->p, width, height);
+    ctx->p.picard_iters    = (picard_iters > 0) ? picard_iters : 1;
+    ctx->p.linear_iters    = (linear_iters > 0) ? linear_iters : 1;
+    ctx->p.dx              = (dx > 1e-6f) ? dx : 1.0f;
+    ctx->p.dy              = (dy > 1e-6f) ? dy : ctx->p.dx;
+    ctx->p.dz              = (dz > 1e-6f) ? dz : 1.0f;
+    ctx->p.dt              = (dt >= 0.0f) ? dt : 0.0f;
+    ctx->p.k_q             = fmaxf(0.0f, k_q);
+    ctx->p.gamma           = hv_quarry_clamp_f(gamma > 0.0f ? gamma : HV_QUARRY_DEFAULT_GAMMA, 0.0f, 4.0f);
+    ctx->p.rho_ice         = (rho_ice > 0.0f) ? rho_ice : HV_QUARRY_DEFAULT_RHO_ICE;
+    ctx->p.rho_water       = (rho_water > 0.0f) ? rho_water : HV_QUARRY_DEFAULT_RHO_WATER;
+    ctx->p.gravity         = (gravity > 0.0f) ? gravity : HV_QUARRY_DEFAULT_GRAVITY;
+    ctx->p.alpha_roughness = fmaxf(0.0f, alpha_roughness);
+    ctx->p.h_cav_default   = fmaxf(0.0f, h_cav_default);
+    ctx->p.k_h_default     = fmaxf(0.0f, k_h_default);
+    ctx->p.p_eff_floor     = (p_eff_floor > 1e-3f) ? p_eff_floor : HV_QUARRY_DEFAULT_PEFF_MIN;
+    ctx->p.omega_sor       = (omega_sor > 0.0f && omega_sor < 2.0f) ? omega_sor : HV_QUARRY_DEFAULT_OMEGA_SOR;
+    ctx->p.tol             = (tol > 0.0f) ? tol : HV_QUARRY_DEFAULT_TOL;
+    ctx->p.accumulate_dt   = accumulate_dt;
+
+    ctx->p.matrix_flags.use_matrix_2d = use_matrix_2d;
+    ctx->p.matrix_flags.use_matrix_3d_mixed_2d = use_matrix_3d_mixed_2d;
+    ctx->p.active_matrix_mode = hv_quarry_normalize_matrix_flags(&ctx->p.matrix_flags);
+
+    ctx->p.solver_flags.use_sor_block_tridiag = use_sor_block_tridiag;
+    ctx->p.solver_flags.use_cg_block_jacobi = use_cg_block_jacobi;
+    ctx->p.solver_flags.use_bicgstab = use_bicgstab;
+    ctx->p.solver_flags.use_none = use_none;
+    ctx->p.active_solver = hv_quarry_normalize_solver_flags(&ctx->p.solver_flags);
+
+    ctx->pool = pool;
+    INI(&ctx->job_counter, 0);
+    INI(&ctx->last_status, 0);
+
+    const uint32_t ux = (uint32_t)width;
+    const uint32_t uy = (uint32_t)height;
+    const int32_t count2d = width * height;
+    const int32_t count3d = count2d * HV_QUARRY_NUM_LAYERS;
+    const size_t f2_bytes = (size_t)count2d * sizeof(float);
+    const size_t d3_bytes = (size_t)count3d * sizeof(double);
+
+    ctx->pw_3d      = fmat3_create(ux, uy, HV_QUARRY_NUM_LAYERS);
+    ctx->pw_prev_3d = fmat3_create(ux, uy, HV_QUARRY_NUM_LAYERS);
+    ctx->kh_3d      = fmat3_create(ux, uy, HV_QUARRY_NUM_LAYERS);
+    ctx->melt_3d    = fmat3_create(ux, uy, HV_QUARRY_NUM_LAYERS);
+    ctx->drain_3d   = fmat3_create(ux, uy, HV_QUARRY_NUM_LAYERS);
+
+    if (!ctx->pw_3d.data || !ctx->pw_prev_3d.data || !ctx->kh_3d.data ||
+        !ctx->melt_3d.data || !ctx->drain_3d.data) {
+        hv_quarry_free_buffers(ctx);
+        hv_quarry_aligned_free(ctx);
+        return NULL;
+    }
+
+    hv_quarry_fill_3d(&ctx->kh_3d, ctx->p.k_h_default);
+
+    ctx->mat_dpw      = (FloatMatrix){ .data = (float*)hv_quarry_aligned_alloc(CL, f2_bytes), .width = width, .height = height };
+    ctx->mat_peff     = (FloatMatrix){ .data = (float*)hv_quarry_aligned_alloc(CL, f2_bytes), .width = width, .height = height };
+    ctx->mat_g_factor = (FloatMatrix){ .data = (float*)hv_quarry_aligned_alloc(CL, f2_bytes), .width = width, .height = height };
+    ctx->mat_eq       = (FloatMatrix){ .data = (float*)hv_quarry_aligned_alloc(CL, f2_bytes), .width = width, .height = height };
+
+    if (!ctx->mat_dpw.data || !ctx->mat_peff.data || !ctx->mat_g_factor.data || !ctx->mat_eq.data) {
+        hv_quarry_free_buffers(ctx);
+        hv_quarry_aligned_free(ctx);
+        return NULL;
+    }
+
+    memset(ctx->mat_dpw.data, 0, f2_bytes);
+    memset(ctx->mat_peff.data, 0, f2_bytes);
+    memset(ctx->mat_g_factor.data, 0, f2_bytes);
+    memset(ctx->mat_eq.data, 0, f2_bytes);
+
+    if (!hv_quarry_alloc_stencil7(&ctx->A_mat, count3d)) {
+        hv_quarry_free_buffers(ctx);
+        hv_quarry_aligned_free(ctx);
+        return NULL;
+    }
+
+    ctx->x_sol = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    ctx->rhs   = (double*)hv_quarry_aligned_alloc(CL, d3_bytes);
+    if (!ctx->x_sol || !ctx->rhs) {
+        hv_quarry_free_buffers(ctx);
+        hv_quarry_aligned_free(ctx);
+        return NULL;
+    }
+    memset(ctx->x_sol, 0, d3_bytes);
+    memset(ctx->rhs,   0, d3_bytes);
+
+    if (ctx->p.active_solver == QUARRY_SOLVER_CG_BLOCK_JACOBI ||
+        ctx->p.active_solver == QUARRY_SOLVER_BICGSTAB) {
+        if (!hv_quarry_ensure_krylov_buffers(ctx)) {
+            hv_quarry_free_buffers(ctx);
+            hv_quarry_aligned_free(ctx);
+            return NULL;
+        }
+    }
+
+    return ctx;
+}
+
+void hv_ffi_quarry_set_solver_flags(
+    HvQuarryCtx* ctx,
+    bool use_sor_block_tridiag,
+    bool use_cg_block_jacobi,
+    bool use_bicgstab,
+    bool use_none
+) {
+    if (!ctx) return;
+    ctx->p.solver_flags.use_sor_block_tridiag = use_sor_block_tridiag;
+    ctx->p.solver_flags.use_cg_block_jacobi = use_cg_block_jacobi;
+    ctx->p.solver_flags.use_bicgstab = use_bicgstab;
+    ctx->p.solver_flags.use_none = use_none;
+    ctx->p.active_solver = hv_quarry_normalize_solver_flags(&ctx->p.solver_flags);
+
+    if (ctx->p.active_solver == QUARRY_SOLVER_CG_BLOCK_JACOBI ||
+        ctx->p.active_solver == QUARRY_SOLVER_BICGSTAB) {
+        if (!hv_quarry_ensure_krylov_buffers(ctx)) {
+            ctx->p.active_solver = QUARRY_SOLVER_SOR_BLOCK_TRIDIAG;
+            hv_quarry_set_solver(&ctx->p.solver_flags, QUARRY_SOLVER_SOR_BLOCK_TRIDIAG);
+        }
+    }
+}
+
+void hv_ffi_quarry_set_matrix_mode(
+    HvQuarryCtx* ctx,
+    bool use_matrix_2d,
+    bool use_matrix_3d_mixed_2d
+) {
+    if (!ctx) return;
+    ctx->p.matrix_flags.use_matrix_2d = use_matrix_2d;
+    ctx->p.matrix_flags.use_matrix_3d_mixed_2d = use_matrix_3d_mixed_2d;
+    ctx->p.active_matrix_mode = hv_quarry_normalize_matrix_flags(&ctx->p.matrix_flags);
+}
+
+void hv_ffi_quarry_bind_buffers(
+    HvQuarryCtx* ctx,
+    const float* u_s_arr,
+    const float* h_ice_arr,
+    const float* p_ice_arr,
+    const float* p_water_arr,
+    const float* h_cav_arr,
+    const float* dpw_in_arr,
+    const float* mask_arr,
+    float* dpw_out,
+    float* p_eff_out,
+    float* g_factor_out,
+    float* e_q_out
+) {
+    if (!ctx) return;
+    ctx->bufs.u_s_arr = u_s_arr;
+    ctx->bufs.h_ice_arr = h_ice_arr;
+    ctx->bufs.p_ice_arr = p_ice_arr;
+    ctx->bufs.p_water_arr = p_water_arr;
+    ctx->bufs.h_cav_arr = h_cav_arr;
+    ctx->bufs.dpw_in_arr = dpw_in_arr;
+    ctx->bufs.mask_arr = mask_arr;
+    ctx->bufs.dpw_out = dpw_out;
+    ctx->bufs.p_eff_out = p_eff_out;
+    ctx->bufs.g_factor_out = g_factor_out;
+    ctx->bufs.e_q_out = e_q_out;
+}
+
+static FloatMatrix3* hv_quarry_select_3d_field(HvQuarryCtx* ctx, int32_t field_id) {
+    switch (field_id) {
+        case QUARRY_LAYER_PW_3D:    return &ctx->pw_3d;
+        case QUARRY_LAYER_KH_3D:    return &ctx->kh_3d;
+        case QUARRY_LAYER_MELT_3D:  return &ctx->melt_3d;
+        case QUARRY_LAYER_DRAIN_3D: return &ctx->drain_3d;
+        default: return NULL;
+    }
+}
+
+int32_t hv_ffi_quarry_set_layer_data(
+    HvQuarryCtx* ctx,
+    int32_t field_id,
+    int32_t layer_z,
+    const float* layer_data_2d
+) {
+    if (!ctx || !layer_data_2d) return -1;
+    if (layer_z < 0 || layer_z >= HV_QUARRY_NUM_LAYERS) return -2;
+    FloatMatrix3* target = hv_quarry_select_3d_field(ctx, field_id);
+    if (!target || !target->data) return -3;
+
+    const size_t plane_elems = target->stride_z;
+    float* dst = &target->data[fmat3_index(target, 0, 0, (uint32_t)layer_z)];
+    memcpy(dst, layer_data_2d, plane_elems * sizeof(float));
+    return 0;
+}
+
+int32_t hv_ffi_quarry_get_layer_data(
+    const HvQuarryCtx* ctx,
+    int32_t field_id,
+    int32_t layer_z,
+    float* out_layer_data_2d
+) {
+    if (!ctx || !out_layer_data_2d) return -1;
+    if (layer_z < 0 || layer_z >= HV_QUARRY_NUM_LAYERS) return -2;
+    const FloatMatrix3* src_mat = hv_quarry_select_3d_field((HvQuarryCtx*)ctx, field_id);
+    if (!src_mat || !src_mat->data) return -3;
+
+    const size_t plane_elems = src_mat->stride_z;
+    const float* src = &src_mat->data[fmat3_index(src_mat, 0, 0, (uint32_t)layer_z)];
+    memcpy(out_layer_data_2d, src, plane_elems * sizeof(float));
+    return 0;
+}
+
+// =========================================================================
+// PHẦN 3D: LẮP RÁP STENCIL 7-ĐIỂM (I - dt * L_3D(K_h)) & BỘ GIẢI
+// =========================================================================
+static void hv_quarry_assemble_3d_range(ParallelRange* range) {
+    HvQuarryCtx* ctx = (HvQuarryCtx*)range->user_data;
+    const int32_t w = ctx->p.width;
+    const int32_t h = ctx->p.height;
+    const double inv_dx2 = (double)ctx->p.dt / ((double)ctx->p.dx * (double)ctx->p.dx);
+    const double inv_dy2 = (double)ctx->p.dt / ((double)ctx->p.dy * (double)ctx->p.dy);
+    const double inv_dz2 = (double)ctx->p.dt / ((double)ctx->p.dz * (double)ctx->p.dz);
+    const double dt = (double)ctx->p.dt;
+
+    const int32_t y0 = (int32_t)range->start_idx;
+    const int32_t y1 = (int32_t)range->end_idx;
+
+    for (int32_t z = 0; z < HV_QUARRY_NUM_LAYERS; ++z) {
+        for (int32_t y = y0; y < y1; ++y) {
+            for (int32_t x = 0; x < w; ++x) {
+                const size_t idx3 = fmat3_index(&ctx->pw_3d, (uint32_t)x, (uint32_t)y, (uint32_t)z);
+                const float kh_c = fmaxf(0.0f, ctx->kh_3d.data[idx3]);
+
+                double aw = 0.0, ae = 0.0, as = 0.0, an = 0.0, ad = 0.0, au = 0.0;
+                if (x > 0) {
+                    aw = inv_dx2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 - 1]));
+                }
+                if (x < w - 1) {
+                    ae = inv_dx2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 + 1]));
+                }
+                if (y > 0) {
+                    as = inv_dy2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 - (size_t)w]));
+                }
+                if (y < h - 1) {
+                    an = inv_dy2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 + (size_t)w]));
+                }
+                if (z > 0) {
+                    ad = inv_dz2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 - ctx->kh_3d.stride_z]));
+                }
+                if (z < HV_QUARRY_NUM_LAYERS - 1) {
+                    au = inv_dz2 * hv_quarry_harmonic_kh(kh_c, fmaxf(0.0f, ctx->kh_3d.data[idx3 + ctx->kh_3d.stride_z]));
+                }
+
+                ctx->A_mat.w[idx3] = aw;
+                ctx->A_mat.e[idx3] = ae;
+                ctx->A_mat.s[idx3] = as;
+                ctx->A_mat.n[idx3] = an;
+                ctx->A_mat.d[idx3] = ad;
+                ctx->A_mat.u[idx3] = au;
+                ctx->A_mat.c[idx3] = 1.0 + aw + ae + as + an + ad + au;
+
+                double src_term = (double)ctx->melt_3d.data[idx3] - (double)ctx->drain_3d.data[idx3];
+                ctx->rhs[idx3] = (double)ctx->pw_prev_3d.data[idx3] + dt * src_term;
+                ctx->x_sol[idx3] = (double)ctx->pw_3d.data[idx3];
+            }
+        }
+    }
+}
+
+typedef struct HvQuarrySorTask {
+    HvQuarryCtx* ctx;
+    int32_t color;
+} HvQuarrySorTask;
+
+static void hv_quarry_sor_block_tridiag_range(ParallelRange* range) {
+    HvQuarrySorTask* st = (HvQuarrySorTask*)range->user_data;
+    HvQuarryCtx* ctx = st->ctx;
+    const int32_t color = st->color;
+    const int32_t w = ctx->p.width;
+    const int32_t h = ctx->p.height;
+    const size_t stride_z = ctx->pw_3d.stride_z;
+    const double omega = (double)ctx->p.omega_sor;
+
+    const int32_t y0 = (int32_t)range->start_idx;
+    const int32_t y1 = (int32_t)range->end_idx;
+
+    for (int32_t y = y0; y < y1; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            if (((x + y) & 1) != color) continue;
+
+            const size_t i0 = (size_t)y * (size_t)w + (size_t)x;
+            const size_t i1 = i0 + stride_z;
+            const size_t i2 = i1 + stride_z;
+            const size_t idx_arr[3] = { i0, i1, i2 };
+
+            double b[3];
+            for (int z = 0; z < 3; ++z) {
+                const size_t idx3 = idx_arr[z];
+                double rhs_z = ctx->rhs[idx3];
+                if (x > 0)     rhs_z += ctx->A_mat.w[idx3] * ctx->x_sol[idx3 - 1];
+                if (x < w - 1) rhs_z += ctx->A_mat.e[idx3] * ctx->x_sol[idx3 + 1];
+                if (y > 0)     rhs_z += ctx->A_mat.s[idx3] * ctx->x_sol[idx3 - (size_t)w];
+                if (y < h - 1) rhs_z += ctx->A_mat.n[idx3] * ctx->x_sol[idx3 + (size_t)w];
+                b[z] = rhs_z;
+            }
+
+            double x0_new, x1_new, x2_new;
+            hv_quarry_thomas3(
+                ctx->A_mat.c[i0], -ctx->A_mat.u[i0],
+                -ctx->A_mat.d[i1], ctx->A_mat.c[i1], -ctx->A_mat.u[i1],
+                -ctx->A_mat.d[i2], ctx->A_mat.c[i2],
+                b[0], b[1], b[2],
+                &x0_new, &x1_new, &x2_new
+            );
+
+            ctx->x_sol[i0] = fmax(0.0, (1.0 - omega) * ctx->x_sol[i0] + omega * x0_new);
+            ctx->x_sol[i1] = fmax(0.0, (1.0 - omega) * ctx->x_sol[i1] + omega * x1_new);
+            ctx->x_sol[i2] = fmax(0.0, (1.0 - omega) * ctx->x_sol[i2] + omega * x2_new);
+        }
+    }
+}
+
+static void hv_quarry_matvec_3d(const HvQuarryCtx* ctx, const double* in_v, double* out_v) {
+    const int32_t w = ctx->p.width;
+    const int32_t h = ctx->p.height;
+    const size_t stride_z = ctx->pw_3d.stride_z;
+
+    for (int32_t z = 0; z < HV_QUARRY_NUM_LAYERS; ++z) {
+        for (int32_t y = 0; y < h; ++y) {
+            for (int32_t x = 0; x < w; ++x) {
+                const size_t idx3 = (size_t)z * stride_z + (size_t)y * (size_t)w + (size_t)x;
+                double val = ctx->A_mat.c[idx3] * in_v[idx3];
+                if (x > 0)     val -= ctx->A_mat.w[idx3] * in_v[idx3 - 1];
+                if (x < w - 1) val -= ctx->A_mat.e[idx3] * in_v[idx3 + 1];
+                if (y > 0)     val -= ctx->A_mat.s[idx3] * in_v[idx3 - (size_t)w];
+                if (y < h - 1) val -= ctx->A_mat.n[idx3] * in_v[idx3 + (size_t)w];
+                if (z > 0)     val -= ctx->A_mat.d[idx3] * in_v[idx3 - stride_z];
+                if (z < 2)     val -= ctx->A_mat.u[idx3] * in_v[idx3 + stride_z];
+                out_v[idx3] = val;
+            }
+        }
+    }
+}
+
+static void hv_quarry_apply_block_jacobi(const HvQuarryCtx* ctx, const double* r_in, double* z_out) {
+    const int32_t w = ctx->p.width;
+    const int32_t h = ctx->p.height;
+    const size_t stride_z = ctx->pw_3d.stride_z;
+
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            const size_t i0 = (size_t)y * (size_t)w + (size_t)x;
+            const size_t i1 = i0 + stride_z;
+            const size_t i2 = i1 + stride_z;
+
+            hv_quarry_thomas3(
+                ctx->A_mat.c[i0], -ctx->A_mat.u[i0],
+                -ctx->A_mat.d[i1], ctx->A_mat.c[i1], -ctx->A_mat.u[i1],
+                -ctx->A_mat.d[i2], ctx->A_mat.c[i2],
+                r_in[i0], r_in[i1], r_in[i2],
+                &z_out[i0], &z_out[i1], &z_out[i2]
+            );
+        }
+    }
+}
+
+static double hv_quarry_dot(const double* a, const double* b, int32_t n) {
+    double sum = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+static void hv_quarry_clamp_nonneg_3d(double* v, int32_t n3) {
+    for (int32_t i = 0; i < n3; ++i) {
+        if (v[i] < 0.0) v[i] = 0.0;
+    }
+}
+
+static void hv_quarry_solve_sor(HvQuarryCtx* ctx, bool allow_pde_parallel) {
+    const int32_t h = ctx->p.height;
+    for (int32_t iter = 0; iter < ctx->p.linear_iters; ++iter) {
+        for (int32_t color = 0; color < 2; ++color) {
+            HvQuarrySorTask task = { .ctx = ctx, .color = color };
+            if (allow_pde_parallel && ctx->pool != NULL) {
+                pool_pde_parallel(ctx->pool, (size_t)h, hv_quarry_sor_block_tridiag_range, &task);
+            } else {
+                ParallelRange rng = {
+                    .start_idx = 0,
+                    .end_idx = (size_t)h,
+                    .thread_id = 0,
+                    .user_data = &task,
+                    .pool = NULL
+                };
+                hv_quarry_sor_block_tridiag_range(&rng);
+            }
+        }
+    }
+}
+
+static void hv_quarry_solve_cg(HvQuarryCtx* ctx) {
+    if (!hv_quarry_ensure_krylov_buffers(ctx)) return;
+    const int32_t n3 = ctx->A_mat.count;
+
+    hv_quarry_matvec_3d(ctx, ctx->x_sol, ctx->q_vec);
+    for (int32_t i = 0; i < n3; ++i) {
+        ctx->r[i] = ctx->rhs[i] - ctx->q_vec[i];
+    }
+
+    const double rhs_norm = sqrt(hv_quarry_dot(ctx->rhs, ctx->rhs, n3));
+    const double tol_abs = (double)ctx->p.tol * fmax(1.0, rhs_norm);
+
+    hv_quarry_apply_block_jacobi(ctx, ctx->r, ctx->z_prec);
+    memcpy(ctx->p_vec, ctx->z_prec, (size_t)n3 * sizeof(double));
+    double rz_old = hv_quarry_dot(ctx->r, ctx->z_prec, n3);
+
+    for (int32_t iter = 0; iter < ctx->p.linear_iters; ++iter) {
+        if (sqrt(hv_quarry_dot(ctx->r, ctx->r, n3)) <= tol_abs) break;
+
+        hv_quarry_matvec_3d(ctx, ctx->p_vec, ctx->q_vec);
+        double pq = hv_quarry_dot(ctx->p_vec, ctx->q_vec, n3);
+        if (fabs(pq) <= 1e-30) break;
+
+        double alpha = rz_old / pq;
+        for (int32_t i = 0; i < n3; ++i) {
+            ctx->x_sol[i] += alpha * ctx->p_vec[i];
+            ctx->r[i]     -= alpha * ctx->q_vec[i];
+        }
+
+        if (sqrt(hv_quarry_dot(ctx->r, ctx->r, n3)) <= tol_abs) break;
+
+        hv_quarry_apply_block_jacobi(ctx, ctx->r, ctx->z_prec);
+        double rz_new = hv_quarry_dot(ctx->r, ctx->z_prec, n3);
+        if (fabs(rz_old) <= 1e-30) break;
+
+        double beta = rz_new / rz_old;
+        for (int32_t i = 0; i < n3; ++i) {
+            ctx->p_vec[i] = ctx->z_prec[i] + beta * ctx->p_vec[i];
+        }
+        rz_old = rz_new;
+    }
+
+    hv_quarry_clamp_nonneg_3d(ctx->x_sol, n3);
+}
+
+static void hv_quarry_solve_bicgstab(HvQuarryCtx* ctx) {
+    if (!hv_quarry_ensure_krylov_buffers(ctx)) return;
+    const int32_t n3 = ctx->A_mat.count;
+
+    hv_quarry_matvec_3d(ctx, ctx->x_sol, ctx->q_vec);
+    for (int32_t i = 0; i < n3; ++i) {
+        ctx->r[i] = ctx->rhs[i] - ctx->q_vec[i];
+        ctx->r0[i] = ctx->r[i];
+        ctx->p_vec[i] = 0.0;
+        ctx->v_vec[i] = 0.0;
+    }
+
+    const double rhs_norm = sqrt(hv_quarry_dot(ctx->rhs, ctx->rhs, n3));
+    const double tol_abs = (double)ctx->p.tol * fmax(1.0, rhs_norm);
+
+    double rho = 1.0, alpha = 1.0, omega = 1.0;
+
+    for (int32_t iter = 0; iter < ctx->p.linear_iters; ++iter) {
+        if (sqrt(hv_quarry_dot(ctx->r, ctx->r, n3)) <= tol_abs) break;
+
+        double rho_new = hv_quarry_dot(ctx->r0, ctx->r, n3);
+        if (fabs(rho_new) <= 1e-30) break;
+
+        double beta = (rho_new / rho) * (alpha / omega);
+        for (int32_t i = 0; i < n3; ++i) {
+            ctx->p_vec[i] = ctx->r[i] + beta * (ctx->p_vec[i] - omega * ctx->v_vec[i]);
+        }
+
+        hv_quarry_apply_block_jacobi(ctx, ctx->p_vec, ctx->z_prec);
+        hv_quarry_matvec_3d(ctx, ctx->z_prec, ctx->v_vec);
+
+        double r0v = hv_quarry_dot(ctx->r0, ctx->v_vec, n3);
+        if (fabs(r0v) <= 1e-30) break;
+        alpha = rho_new / r0v;
+
+        for (int32_t i = 0; i < n3; ++i) {
+            ctx->s_vec[i] = ctx->r[i] - alpha * ctx->v_vec[i];
+        }
+        if (sqrt(hv_quarry_dot(ctx->s_vec, ctx->s_vec, n3)) <= tol_abs) {
+            for (int32_t i = 0; i < n3; ++i) {
+                ctx->x_sol[i] += alpha * ctx->z_prec[i];
+            }
+            break;
+        }
+
+        hv_quarry_apply_block_jacobi(ctx, ctx->s_vec, ctx->q_vec);
+        hv_quarry_matvec_3d(ctx, ctx->q_vec, ctx->t_vec);
+
+        double tt = hv_quarry_dot(ctx->t_vec, ctx->t_vec, n3);
+        if (fabs(tt) <= 1e-30) break;
+        omega = hv_quarry_dot(ctx->t_vec, ctx->s_vec, n3) / tt;
+
+        for (int32_t i = 0; i < n3; ++i) {
+            ctx->x_sol[i] += alpha * ctx->z_prec[i] + omega * ctx->q_vec[i];
+            ctx->r[i] = ctx->s_vec[i] - omega * ctx->t_vec[i];
+        }
+
+        rho = rho_new;
+        if (fabs(omega) <= 1e-30) break;
+    }
+
+    hv_quarry_clamp_nonneg_3d(ctx->x_sol, n3);
+}
+
+static void hv_quarry_solve_3d_hydrology(HvQuarryCtx* ctx, bool allow_pde_parallel) {
+    const int32_t h = ctx->p.height;
+    const size_t total3d = ctx->pw_3d.element_count;
+
+    memcpy(ctx->pw_prev_3d.data, ctx->pw_3d.data, total3d * sizeof(float));
+
+    if (allow_pde_parallel && ctx->pool != NULL) {
+        pool_pde_parallel(ctx->pool, (size_t)h, hv_quarry_assemble_3d_range, ctx);
+    } else {
+        ParallelRange rng = {
+            .start_idx = 0,
+            .end_idx = (size_t)h,
+            .thread_id = 0,
+            .user_data = ctx,
+            .pool = NULL
+        };
+        hv_quarry_assemble_3d_range(&rng);
+    }
+
+    switch (ctx->p.active_solver) {
+        case QUARRY_SOLVER_SOR_BLOCK_TRIDIAG:
+            hv_quarry_solve_sor(ctx, allow_pde_parallel);
+            break;
+        case QUARRY_SOLVER_CG_BLOCK_JACOBI:
+            hv_quarry_solve_cg(ctx);
+            break;
+        case QUARRY_SOLVER_BICGSTAB:
+            hv_quarry_solve_bicgstab(ctx);
+            break;
+        case QUARRY_SOLVER_NONE:
+        default:
+            hv_quarry_clamp_nonneg_3d(ctx->x_sol, ctx->A_mat.count);
+            break;
+    }
+
+    for (size_t i = 0; i < total3d; ++i) {
+        ctx->pw_3d.data[i] = (float)fmax(0.0, ctx->x_sol[i]);
+    }
+}
+
+// =========================================================================
+// PHẦN 2D: XẤP XỈ 2D & ĐỊNH LUẬT IVERSON (2012) TUYẾN TÍNH HÓA QUARRYING
+// =========================================================================
+static void hv_quarry_eval_2d_range(ParallelRange* range) {
+    HvQuarryCtx* ctx = (HvQuarryCtx*)range->user_data;
+    const HvQuarryParams* p = &ctx->p;
+    const HvQuarryBuffers* b = &ctx->bufs;
+
+    const int32_t w = p->width;
+    const int32_t y0 = (int32_t)range->start_idx;
+    const int32_t y1 = (int32_t)range->end_idx;
+    const size_t stride_z = ctx->pw_3d.stride_z;
+
+    const bool mode_3d = (p->active_matrix_mode == QUARRY_MATRIX_3D_MIXED_2D);
+
+    for (int32_t y = y0; y < y1; ++y) {
+        const int32_t row = y * w;
+        for (int32_t x = 0; x < w; ++x) {
+            const int32_t idx = row + x;
+
+            const float u_s = b->u_s_arr ? fmaxf(0.0f, b->u_s_arr[idx]) : 0.0f;
+            const float mask = b->mask_arr ? hv_quarry_clamp_f(b->mask_arr[idx], 0.0f, 1.0f) : 1.0f;
+
+            float p_ice = 0.0f;
+            if (b->p_ice_arr != NULL) {
+                p_ice = fmaxf(0.0f, b->p_ice_arr[idx]);
+            } else if (b->h_ice_arr != NULL) {
+                p_ice = p->rho_ice * p->gravity * fmaxf(0.0f, b->h_ice_arr[idx]);
+            }
+
+            float pw_basal = 0.0f;
+            float dpw = 0.0f;
+
+            if (mode_3d) {
+                const size_t i0 = (size_t)idx;
+                const size_t i1 = i0 + stride_z;
+                const size_t i2 = i1 + stride_z;
+
+                const float pw_l0 = ctx->pw_3d.data[i0];
+                const float pw_l1 = ctx->pw_3d.data[i1];
+                const float pw_l2 = ctx->pw_3d.data[i2];
+                const float pw_l1_prev = ctx->pw_prev_3d.data[i1];
+
+                pw_basal = (b->p_water_arr != NULL) ? fmaxf(0.0f, b->p_water_arr[idx]) : pw_l1;
+
+                if (b->dpw_in_arr != NULL) {
+                    dpw = fmaxf(0.0f, b->dpw_in_arr[idx]);
+                } else {
+                    const float temporal_fluct = fm_abs(pw_l1 - pw_l1_prev);
+                    const float vertical_fluct = fm_abs(pw_l1 - 0.5f * (pw_l0 + pw_l2));
+                    dpw = temporal_fluct + vertical_fluct;
+                }
+            } else {
+                pw_basal = (b->p_water_arr != NULL) ? fmaxf(0.0f, b->p_water_arr[idx]) : 0.0f;
+                if (b->dpw_in_arr != NULL) {
+                    dpw = fmaxf(0.0f, b->dpw_in_arr[idx]);
+                } else {
+                    const float h_cav = (b->h_cav_arr != NULL) ? fmaxf(0.0f, b->h_cav_arr[idx]) : p->h_cav_default;
+                    if (h_cav > p->h_cav_min && u_s > 0.0f) {
+                        dpw = p->alpha_roughness * (u_s / h_cav) * (p->rho_water * p->gravity * h_cav);
+                    } else {
+                        dpw = 0.0f;
+                    }
+                }
+            }
+
+            const float p_eff = fmaxf(p->p_eff_floor, p_ice - pw_basal);
+            const float ratio = dpw / p_eff;
+            const float ratio_gamma = hv_quarry_pow_gamma(ratio, p->gamma);
+
+            const float g_k = p->k_q * u_s * ratio_gamma * mask;
+            const float e_out = p->accumulate_dt ? (g_k * p->dt) : g_k;
+
+            ctx->mat_dpw.data[idx]      = dpw;
+            ctx->mat_peff.data[idx]     = p_eff;
+            ctx->mat_g_factor.data[idx] = g_k;
+            ctx->mat_eq.data[idx]       = e_out;
+
+            if (b->dpw_out)      b->dpw_out[idx] = dpw;
+            if (b->p_eff_out)    b->p_eff_out[idx] = p_eff;
+            if (b->g_factor_out) b->g_factor_out[idx] = g_k;
+            b->e_q_out[idx] = e_out;
+        }
+    }
+}
+
+static int32_t hv_quarry_execute_internal(HvQuarryCtx* ctx, bool allow_pde_parallel) {
+    if (!ctx || !ctx->bufs.e_q_out) return -1;
+    if (ctx->p.width <= 0 || ctx->p.height <= 0) return -2;
+
+    const int32_t h = ctx->p.height;
+
+    for (int32_t k = 0; k < ctx->p.picard_iters; ++k) {
+        if (ctx->p.active_matrix_mode == QUARRY_MATRIX_3D_MIXED_2D) {
+            hv_quarry_solve_3d_hydrology(ctx, allow_pde_parallel);
+        }
+
+        if (allow_pde_parallel && ctx->pool != NULL) {
+            pool_pde_parallel(ctx->pool, (size_t)h, hv_quarry_eval_2d_range, ctx);
+        } else {
+            ParallelRange rng = {
+                .start_idx = 0,
+                .end_idx = (size_t)h,
+                .thread_id = 0,
+                .user_data = ctx,
+                .pool = NULL
+            };
+            hv_quarry_eval_2d_range(&rng);
+        }
+    }
+
+    return 0;
+}
+
+// =========================================================================
+// CHẠY ĐỒNG BỘ & BẤT ĐỒNG BỘ (THREADPOOL)
+// =========================================================================
+int32_t hv_quarry_run_sync(HvQuarryCtx* ctx) {
+    if (!ctx) return -1;
+    ST(&ctx->last_status, 1, memory_order_release);
+    int32_t rc = hv_quarry_execute_internal(ctx, true);
+    ST(&ctx->last_status, (rc == 0) ? 2 : rc, memory_order_release);
+    return rc;
+}
+
+int32_t hv_ffi_quarry_run_sync(HvQuarryCtx* ctx) {
+    return hv_quarry_run_sync(ctx);
+}
+
+static void* hv_quarry_worker_task(TaskHandle* self, void* arg) {
+    (void)self;
+    HvQuarryCtx* ctx = (HvQuarryCtx*)arg;
+    ST(&ctx->last_status, 1, memory_order_release);
+    int32_t rc = hv_quarry_execute_internal(ctx, false);
+    ST(&ctx->last_status, (rc == 0) ? 2 : rc, memory_order_release);
+    return NULL;
+}
+
+bool hv_ffi_quarry_submit_async(HvQuarryCtx* ctx) {
+    if (!ctx || !ctx->pool || !ctx->bufs.e_q_out) return false;
+    TaskHandle* task = pool_create_task_ex(
+        ctx->pool,
+        hv_quarry_worker_task,
+        ctx,
+        TASK_PRIO_NORMAL,
+        CORE_TYPE_PCORE
+    );
+    if (!task) return false;
+    ST(&ctx->last_status, 1, memory_order_release);
+    pool_submit_task(task, &ctx->job_counter, NULL);
+    return true;
+}
+
+bool hv_ffi_quarry_poll_done(const HvQuarryCtx* ctx) {
+    if (!ctx) return true;
+    return LD(&ctx->job_counter, memory_order_acquire) <= 0;
+}
+
+void hv_ffi_quarry_wait_done(HvQuarryCtx* ctx) {
+    if (!ctx) return;
+    pool_wait(&ctx->job_counter);
+}
+
+void hv_ffi_quarry_destroy(HvQuarryCtx* ctx) {
+    if (!ctx) return;
+    hv_ffi_quarry_wait_done(ctx);
+    hv_quarry_free_buffers(ctx);
+    hv_quarry_aligned_free(ctx);
+}
